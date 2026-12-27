@@ -8,14 +8,17 @@
 
 #include "shared_api.hpp"
 
+#include "autograd/adam.hpp"
 #include "autograd/cross_entropy_loss.hpp"
 #include "autograd/sgd.hpp"
 #include "modules/module.hpp"
 #include "storage/cpu_storage.hpp"
 #include "tensors/symbol_tensor.hpp"
 
+#include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <mutex>
 
 #define META_LOCK_GUARD()                                                      \
@@ -66,6 +69,8 @@ struct ModuleResult {
   std::mutex mtx;
   ModulePtr m;
   TensorPtr t;
+  // Created on the first Adam step, and kept between steps
+  std::unique_ptr<Adam> adam;
   int error;
   ModuleResult(ModulePtr a) : m(a), t(nullptr), error(0) {}
 };
@@ -75,6 +80,80 @@ std::mutex meta_operation_mutex;
 int meta_error = 0;
 
 std::vector<ModuleResultPtr> module_results;
+
+// Contributed by (Anthropic) Claude
+/// One forward and backward pass, then "step" on the parameters. Returns the
+/// loss from before the step (or NaN on failure, with the module error set).
+template <typename Fn>
+static double train_step_impl(ModuleResult &r, uintw n, const uintw *shape,
+                              const intw *input_ids, uintw n_target,
+                              const intw *target_ids, Fn step) {
+  double loss_value = std::numeric_limits<double>::quiet_NaN();
+
+  try {
+    // 1. Switch to training mode
+    r.m->train();
+
+    // 2. Build input SymbolTensor (same as forward_int)
+    std::vector<tcapint> sh(n);
+    tcapint size = 1U;
+    for (size_t i = 0U; i < n; ++i) {
+      sh[i] = (tcapint)shape[i];
+      size *= sh[i];
+    }
+    if (!n || !size || (n_target != size)) {
+      throw std::invalid_argument(
+          "Training needs one target for each input, and at least one input!");
+    }
+    const std::vector<symint> v(input_ids, input_ids + size);
+    SymbolTensorPtr x = std::make_shared<SymbolTensor>(v, sh);
+
+    const std::vector<symint> tgt(target_ids, target_ids + n_target);
+    SymbolTensorPtr targets = std::make_shared<SymbolTensor>(
+        tgt, std::vector<tcapint>{(tcapint)n_target});
+
+    // 3. Forward pass
+    TensorPtr logits = r.m->forward(x);
+    // logits shape: [1, seq_len, vocab_size]
+    const symint vocab_size = (symint)logits->shape.back();
+    for (const symint &t : tgt) {
+      if ((t < 0) || (t >= vocab_size)) {
+        throw std::invalid_argument("Target ID is outside of the vocabulary!");
+      }
+    }
+
+    // 4. Cross-entropy loss over target_ids
+    // For each position t, loss += -log(softmax(logits[0,t,:])[target_ids[t]])
+    TensorPtr loss = cross_entropy_loss(logits, targets);
+    const StoragePtr ls = loss->storage->cpu();
+    const double l =
+        (double)(*static_cast<RealStorage *>(ls.get()))[loss->offset];
+    if (!std::isfinite(l)) {
+      // (Stop before the update, which would ruin every parameter.)
+      throw std::domain_error("Training loss is not finite!");
+    }
+
+    // 5. Backward pass
+    Tensor::backward(loss);
+
+    // 6. Optimizer update
+    step(r.m->parameters());
+
+    loss_value = l;
+  } catch (const std::exception &ex) {
+    std::cout << ex.what() << std::endl;
+    r.error = 1;
+  }
+
+  // 7. Back to eval mode. (This also drops the gradients.)
+  r.m->eval();
+  // Any cached keys and values came from the old parameters.
+  if (r.m->get_kv_cache_len()) {
+    r.m->reset_cache();
+  }
+
+  return loss_value;
+}
 
 extern "C" {
 MICROSOFT_QUANTUM_DECL int get_error(_In_ const uintw mid) {
@@ -363,75 +442,43 @@ MICROSOFT_QUANTUM_DECL void get_result(_In_ uintw mid, double *d) {
   }
 }
 
-// Contributed by (Anthropic) Claude
-MICROSOFT_QUANTUM_DECL void
+MICROSOFT_QUANTUM_DECL double
 train_step(_In_ uintw mid, _In_ uintw n, _In_reads_(n) uintw *shape,
            _In_ intw *input_ids, _In_ uintw n_target,
            _In_reads_(n_target) intw *target_ids, _In_ double learning_rate) {
+  MODULE_LOCK_GUARD_INT(mid);
+
+  return train_step_impl(*(module_results[mid]), n, shape, input_ids, n_target,
+                         target_ids,
+                         [&](const std::vector<ParameterPtr> &params) {
+                           sgd_step(params, real1(learning_rate));
+                         });
+}
+
+MICROSOFT_QUANTUM_DECL double
+train_step_adam(_In_ uintw mid, _In_ uintw n, _In_reads_(n) uintw *shape,
+                _In_ intw *input_ids, _In_ uintw n_target,
+                _In_reads_(n_target) intw *target_ids,
+                _In_ double learning_rate) {
+  MODULE_LOCK_GUARD_INT(mid);
+
+  ModuleResult &r = *(module_results[mid]);
+  return train_step_impl(r, n, shape, input_ids, n_target, target_ids,
+                         [&](const std::vector<ParameterPtr> &params) {
+                           if (!r.adam) {
+                             r.adam = std::unique_ptr<Adam>(
+                                 new Adam(real1(learning_rate)));
+                             r.adam->register_parameters(params);
+                           }
+                           r.adam->lr = real1(learning_rate);
+                           adam_step(*(r.adam), params);
+                         });
+}
+
+/// Discard the Adam moments and step count, so the next Adam step starts fresh
+MICROSOFT_QUANTUM_DECL void reset_adam(_In_ uintw mid) {
   MODULE_LOCK_GUARD_VOID(mid);
-
-  try {
-    // 1. Switch to training mode
-    module_results[mid]->m->train();
-
-    // 2. Build input SymbolTensor (same as forward_int)
-    std::vector<tcapint> sh(n);
-    std::vector<tcapint> st(n);
-    tcapint stride = 1U;
-    for (size_t i = 0U; i < n; ++i) {
-      sh[i] = (tcapint)shape[i];
-      st[i] = stride;
-      stride *= sh[i];
-    }
-    tcapint max_index = 0U;
-    for (size_t i = 0U; i < sh.size(); ++i) {
-      max_index += (sh[i] - 1U) * st[i];
-    }
-    if (!sh.empty()) {
-      ++max_index;
-    }
-    std::vector<symint> v(max_index);
-    for (size_t i = 0U; i < max_index; ++i) {
-      v[i] = (symint)input_ids[i];
-    }
-    SymbolTensorPtr x = std::make_shared<SymbolTensor>(v, sh);
-
-    std::vector<symint> tgt(n_target);
-    for (tcapint i = 0U; i < n_target; ++i) {
-      tgt[i] = (symint)target_ids[i];
-    }
-    SymbolTensorPtr targets = std::make_shared<SymbolTensor>(
-        tgt, std::vector<tcapint>{(tcapint)n_target});
-
-    // 3. Forward pass
-    TensorPtr logits = module_results[mid]->m->forward(x);
-    // logits shape: [1, seq_len, vocab_size]
-
-    // 4. Cross-entropy loss over target_ids
-    // For each position t, loss += -log(softmax(logits[0,t,:])[target_ids[t]])
-    TensorPtr loss = cross_entropy_loss(logits, targets);
-
-    // 5. Backward pass
-    Tensor::backward(loss);
-
-    // 6. SGD update
-    // p = p - lr * grad
-    sgd_step(module_results[mid]->m->parameters(), real1(learning_rate));
-
-    // 7. Zero gradients
-    // for (const auto &p : module_results[mid]->m->parameters()) {
-    //     if (p->grad) {
-    //         p->grad->storage->FillZeros();
-    //     }
-    // }
-
-    // 8. Back to eval mode
-    module_results[mid]->m->eval();
-
-  } catch (const std::exception &ex) {
-    std::cout << ex.what() << std::endl;
-    module_results[mid]->error = 1;
-  }
+  module_results[mid]->adam = nullptr;
 }
 
 /// Reset KV cache

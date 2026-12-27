@@ -53,34 +53,39 @@ ParallelFor::ParallelFor()
 }
 
 void ParallelFor::par_for(const tcapint &begin, const tcapint &end,
-                          ParallelFunc fn) {
+                          ParallelFunc fn, const bool &serial) {
   par_for_inc(
-      begin, end - begin, [](const tcapint &i) { return i; }, fn);
+      begin, end - begin, [](const tcapint &i) { return i; }, fn, serial);
 }
 
-void ParallelFor::par_for(const ComplexSparseVector &sparseMap,
-                          ParallelFunc fn) {
+void ParallelFor::par_for(const ComplexSparseVector &sparseMap, ParallelFunc fn,
+                          const bool &serial) {
   std::vector<tcapint> keys;
   for (auto it = sparseMap.begin(); it != sparseMap.end(); ++it) {
     keys.push_back(it->first);
   }
   par_for_inc(
-      0U, sparseMap.size(), [&keys](const tcapint &i) { return keys[i]; }, fn);
+      0U, sparseMap.size(), [&keys](const tcapint &i) { return keys[i]; }, fn,
+      serial);
 }
 
-void ParallelFor::par_for(const RealSparseVector &sparseMap, ParallelFunc fn) {
+void ParallelFor::par_for(const RealSparseVector &sparseMap, ParallelFunc fn,
+                          const bool &serial) {
   std::vector<tcapint> keys;
   for (auto it = sparseMap.begin(); it != sparseMap.end(); ++it) {
     keys.push_back(it->first);
   }
   par_for_inc(
-      0U, sparseMap.size(), [&keys](const tcapint &i) { return keys[i]; }, fn);
+      0U, sparseMap.size(), [&keys](const tcapint &i) { return keys[i]; }, fn,
+      serial);
 }
 
-void ParallelFor::par_for(const std::set<tcapint> &sparseSet, ParallelFunc fn) {
+void ParallelFor::par_for(const std::set<tcapint> &sparseSet, ParallelFunc fn,
+                          const bool &serial) {
   std::vector<tcapint> keys(sparseSet.begin(), sparseSet.end());
   par_for_inc(
-      0U, sparseSet.size(), [&keys](const tcapint &i) { return keys[i]; }, fn);
+      0U, sparseSet.size(), [&keys](const tcapint &i) { return keys[i]; }, fn,
+      serial);
 }
 
 #if WEED_ENABLE_PTHREAD
@@ -89,14 +94,15 @@ void ParallelFor::par_for(const std::set<tcapint> &sparseSet, ParallelFunc fn) {
  * caller to control the incrementation offset through 'inc'.
  */
 void ParallelFor::par_for_inc(const tcapint &begin, const tcapint &itemCount,
-                              IncrementFunc inc, ParallelFunc fn) {
+                              IncrementFunc inc, ParallelFunc fn,
+                              const bool &serial) {
   const tcapint Stride = pStride;
   unsigned threads = (unsigned)(itemCount / pStride);
   if (threads > numCores) {
     threads = numCores;
   }
 
-  if (threads <= 1U) {
+  if (serial || (threads <= 1U)) {
     const tcapint maxLcv = begin + itemCount;
     for (tcapint j = begin; j < maxLcv; ++j) {
       fn(inc(j), 0U);
@@ -137,7 +143,8 @@ void ParallelFor::par_for_inc(const tcapint &begin, const tcapint &itemCount,
  * caller to control the incrementation offset through 'inc'.
  */
 void ParallelFor::par_for_inc(const tcapint &begin, const tcapint &itemCount,
-                              IncrementFunc inc, ParallelFunc fn) {
+                              IncrementFunc inc, ParallelFunc fn,
+                              const bool &serial) {
   const tcapint maxLcv = begin + itemCount;
   for (tcapint j = begin; j < maxLcv; ++j) {
     fn(inc(j), 0U);

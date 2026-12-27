@@ -31,17 +31,17 @@
   if (out.storage->is_sparse() && a.storage->is_sparse() &&                    \
       a.is_contiguous()) {                                                     \
     GET_STORAGE(strg, a, sa);                                                  \
-    pfControl.par_for(sa->data, fn);                                           \
+    pfControl.par_for(sa->data, fn, out.storage->is_sparse());                 \
   } else {                                                                     \
-    pfControl.par_for(0, n, fn);                                               \
+    pfControl.par_for(0, n, fn, out.storage->is_sparse());                     \
   }
 
 #define SPARSE_CPU_2_SWITCH(strg)                                              \
   if (b.storage->is_sparse() && b.is_contiguous()) {                           \
     GET_STORAGE(strg, b, sb);                                                  \
-    pfControl.par_for(sb->data, fn);                                           \
+    pfControl.par_for(sb->data, fn, a.storage->is_sparse());                   \
   } else {                                                                     \
-    pfControl.par_for(0, n, fn);                                               \
+    pfControl.par_for(0, n, fn, a.storage->is_sparse());                       \
   }
 
 #define SPARSE_CPU_3_RUN(storage1, storage2)                                   \
@@ -56,9 +56,9 @@
     for (auto it = sb->data.begin(); it != sb->data.end(); ++it) {             \
       keys.insert(it->first);                                                  \
     }                                                                          \
-    pfControl.par_for(keys, fn);                                               \
+    pfControl.par_for(keys, fn, out.storage->is_sparse());                     \
   } else {                                                                     \
-    pfControl.par_for(0, n, fn);                                               \
+    pfControl.par_for(0, n, fn, out.storage->is_sparse());                     \
   }
 
 #define SPARSE_CPU_GRAD_3_RUN(storage1, storage2)                              \
@@ -73,7 +73,7 @@
     for (auto it = so->data.begin(); it != so->data.end(); ++it) {             \
       keys.insert(it->first);                                                  \
     }                                                                          \
-    pfControl.par_for(keys, fn);                                               \
+    pfControl.par_for(keys, fn, din.storage->is_sparse());                     \
   } else {                                                                     \
-    pfControl.par_for(0, n, fn);                                               \
+    pfControl.par_for(0, n, fn, din.storage->is_sparse());                     \
   }

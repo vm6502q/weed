@@ -49,7 +49,9 @@ public:
   tcapint GetStride() { return pStride; }
   tlenint GetPreferredConcurrencyPower() { return dispatchThreshold; }
   /*
-   * Parallelization routines for spreading work across multiple cores.
+   * Parallelization routines for spreading work across multiple cores. (If
+   * "serial" is true, just one thread is used. This is necessary when fn writes
+   * to sparse storage, which is not safe for concurrent writes.)
    */
 
   /**
@@ -57,25 +59,29 @@ public:
    * the caller to control the incrementation offset through 'inc'.
    */
   void par_for_inc(const tcapint &begin, const tcapint &itemCount,
-                   IncrementFunc, ParallelFunc fn);
+                   IncrementFunc, ParallelFunc fn, const bool &serial = false);
 
   /**
    * Call fn once for every numerical value between begin and end.
    */
-  void par_for(const tcapint &begin, const tcapint &end, ParallelFunc fn);
+  void par_for(const tcapint &begin, const tcapint &end, ParallelFunc fn,
+               const bool &serial = false);
 
   /**
    * Call fn once for every value in a sparse map.
    */
-  void par_for(const RealSparseVector &sparseMap, ParallelFunc fn);
+  void par_for(const RealSparseVector &sparseMap, ParallelFunc fn,
+               const bool &serial = false);
   /**
    * Call fn once for every value in a sparse map.
    */
-  void par_for(const ComplexSparseVector &sparseMap, ParallelFunc fn);
+  void par_for(const ComplexSparseVector &sparseMap, ParallelFunc fn,
+               const bool &serial = false);
   /**
    * Call fn once for every value in a sparse set.
    */
-  void par_for(const std::set<tcapint> &sparseMap, ParallelFunc fn);
+  void par_for(const std::set<tcapint> &sparseMap, ParallelFunc fn,
+               const bool &serial = false);
 };
 
 extern ParallelFor pfControl;

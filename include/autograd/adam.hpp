@@ -45,6 +45,9 @@ struct Adam {
    * Register a parameter with this optimizer
    */
   void register_parameter(ParameterPtr p) {
+    // (See sgd_step(): after a forward pass, a parameter might still have its
+    // broadcast shape, but the moments need the shape that it is stored with.)
+    p->reset_broadcast();
     AdamState s;
     s.m = Tensor::allocate_like(*(p.get()), p->storage->dtype, false,
                                 p->storage->is_sparse());

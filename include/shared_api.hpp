@@ -51,10 +51,16 @@ MICROSOFT_QUANTUM_DECL uintw get_result_size(_In_ uintw mid);
 MICROSOFT_QUANTUM_DECL uintw get_result_offset(_In_ uintw mid);
 MICROSOFT_QUANTUM_DECL uintw get_result_type(_In_ uintw mid);
 MICROSOFT_QUANTUM_DECL void get_result(_In_ uintw mid, double *d);
-MICROSOFT_QUANTUM_DECL void
+MICROSOFT_QUANTUM_DECL double
 train_step(_In_ uintw mid, _In_ uintw n, _In_reads_(n) uintw *shape,
            _In_ intw *input_ids, _In_ uintw n_target,
            _In_reads_(n_target) intw *target_ids, _In_ double learning_rate);
+MICROSOFT_QUANTUM_DECL double
+train_step_adam(_In_ uintw mid, _In_ uintw n, _In_reads_(n) uintw *shape,
+                _In_ intw *input_ids, _In_ uintw n_target,
+                _In_reads_(n_target) intw *target_ids,
+                _In_ double learning_rate);
+MICROSOFT_QUANTUM_DECL void reset_adam(_In_ uintw mid);
 MICROSOFT_QUANTUM_DECL void reset_kv_cache(_In_ uintw mid);
 MICROSOFT_QUANTUM_DECL void set_max_kv_seq_len(_In_ uintw mid, _In_ uintw m);
 }

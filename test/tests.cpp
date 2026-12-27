@@ -16,6 +16,8 @@
 
 #include "tests.hpp"
 
+#include "autograd/adam.hpp"
+#include "autograd/cross_entropy_loss.hpp"
 #include "autograd/sgd.hpp"
 #include "autograd/zero_grad.hpp"
 #include "modules/embedding.hpp"
@@ -1740,6 +1742,61 @@ TEST_CASE("test_sgd_broadcast_bias_update") {
 // most useful when small tensors are forced onto the device:
 //     WEED_GSTRIDE=1 ./unittest --device-gpu
 
+TEST_CASE("test_adam_register_after_forward") {
+  // Registering a parameter after a forward pass has broadcast it must still
+  // give it one moment (and one update) per stored element.
+  LinearPtr l =
+      std::make_shared<Linear>(2, 3, true, true, DType::REAL, TEST_DTAG);
+  l->train();
+  TensorPtr x = std::make_shared<Tensor>(
+      std::vector<real1>{R(1), R(2), R(3), R(4), R(5), R(6), R(7), R(8)},
+      std::vector<tcapint>{1, 4, 2}, false, TEST_DTAG);
+  Adam opt(R(0.5));
+  for (size_t i = 1U; i <= 2U; ++i) {
+    Tensor::backward(Tensor::sum(l->forward(x)));
+    if (i == 1U) {
+      opt.register_parameters(l->parameters());
+    }
+    adam_step(opt, l->parameters());
+    zero_grad(l->parameters());
+    // The gradient is constant, so each Adam step is just the learning rate.
+    l->bias->reset_broadcast();
+    REQUIRE(opt.state[l->bias].m->get_broadcast_size() == 3U);
+    for (const real1_f &b : to_vector(Tensor::detach(l->bias))) {
+      REQUIRE_FLOAT(b, R(-0.5) * R(i));
+    }
+  }
+}
+
+TEST_CASE("test_cross_entropy_large_vocabulary") {
+  // This is large enough to use several threads, while the gradient of the
+  // product with the (sparse) one-hot targets is written to sparse storage.
+  const tcapint T = 32U;
+  const tcapint V = 50257U;
+  TensorPtr logits =
+      std::make_shared<Tensor>(std::vector<real1>(T * V, R(0)),
+                               std::vector<tcapint>{1U, T, V}, true, TEST_DTAG);
+  std::vector<symint> ids(T);
+  for (tcapint i = 0U; i < T; ++i) {
+    ids[i] = (symint)((i * 1571U) % V);
+  }
+  TensorPtr loss = cross_entropy_loss(
+      logits, std::make_shared<SymbolTensor>(ids, std::vector<tcapint>{T}));
+  REQUIRE_FLOAT(to_vector(Tensor::detach(loss))[0U], std::log((real1_f)V));
+
+  Tensor::backward(loss);
+  // d(loss)/d(logit) = (softmax - one_hot) / T
+  const std::vector<real1_f> g = to_vector(Tensor::detach(logits->grad));
+  REQUIRE(g.size() == (T * V));
+  real1_f other = 0;
+  for (tcapint i = 0U; i < T; ++i) {
+    const tcapint k = i + T * (tcapint)ids[i];
+    REQUIRE(std::abs(g[k] * T + 1) < 0.001f);
+    other = std::max(other, std::abs(g[k + ((i + 1U < T) ? 1 : -1)]));
+  }
+  REQUIRE(other < 0.001f);
+}
+
 TEST_CASE("test_leading_extent_one_and_broadcast") {
   // (1, 3, 4): a contiguous tensor whose stride[0] is 0
   const tcapint T = 3U, D = 4U;
@@ -1840,6 +1897,46 @@ TEST_CASE("test_embedding_repeated_tokens") {
   for (tcapint tok = 0U; tok < vocab; ++tok) {
     for (tcapint d = 0U; d < dim; ++d) {
       REQUIRE_FLOAT(g[tok + vocab * d], count[tok]);
+    }
+  }
+}
+
+TEST_CASE("test_transposed_matmul_values") {
+  // Transposed views must give the same product as contiguous operands, for
+  // extents of 1 as well.
+  for (const tcapint M : {1U, 2U, 5U}) {
+    for (const tcapint K : {1U, 3U, 4U}) {
+      for (const tcapint N : {1U, 2U, 6U}) {
+        std::vector<real1> av(M * K), atv(M * K), bv(K * N), btv(K * N);
+        for (tcapint k = 0U; k < K; ++k) {
+          for (tcapint i = 0U; i < M; ++i) {
+            av[i + k * M] = atv[k + i * K] = real1((real1_f)(i + 2U * k) - 3);
+          }
+          for (tcapint j = 0U; j < N; ++j) {
+            bv[k + j * K] = btv[j + k * N] = real1((real1_f)(3U * k + j) - 2);
+          }
+        }
+        const auto t = [](const std::vector<real1> &v, const tcapint &r,
+                          const tcapint &c) {
+          return std::make_shared<Tensor>(v, std::vector<tcapint>{r, c}, false,
+                                          TEST_DTAG);
+        };
+        const TensorPtr a[2U]{t(av, M, K), Tensor::transpose(t(atv, K, M))};
+        const TensorPtr b[2U]{t(bv, K, N), Tensor::transpose(t(btv, N, K))};
+        for (size_t p = 0U; p < 4U; ++p) {
+          const std::vector<real1_f> y = to_vector(a[p & 1U] >> b[p >> 1U]);
+          REQUIRE(y.size() == (M * N));
+          for (tcapint i = 0U; i < M; ++i) {
+            for (tcapint j = 0U; j < N; ++j) {
+              real1_f e = 0;
+              for (tcapint k = 0U; k < K; ++k) {
+                e += (real1_f)av[i + k * M] * (real1_f)bv[k + j * K];
+              }
+              REQUIRE_FLOAT(y[i + j * M], e);
+            }
+          }
+        }
+      }
     }
   }
 }

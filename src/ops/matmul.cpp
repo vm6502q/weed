@@ -142,10 +142,16 @@ static inline void cpu_real(const Tensor &a, const Tensor &b, Tensor &out) {
   // stride (so any valid leading dimension will do). Without this, every
   // (1 x K) row vector, like a single token in KV-cached text generation,
   // would fall through to the (much slower) hand-rolled kernel.
-  const bool a_ok =
+  const bool a_n =
       ((d.M == 1U) || (d.A_s0 == 1U)) && ((d.K == 1U) || (d.A_s1 >= d.M));
-  const bool b_ok =
+  const bool b_n =
       ((d.K == 1U) || (d.B_s0 == 1U)) && ((d.N == 1U) || (d.B_s1 >= d.K));
+  // A transposed view (like back-propagation uses, for both operands) has these
+  // strides the other way around, and BLAS can read it as a transpose.
+  const bool a_t =
+      ((d.K == 1U) || (d.A_s1 == 1U)) && ((d.M == 1U) || (d.A_s0 >= d.K));
+  const bool b_t =
+      ((d.N == 1U) || (d.B_s1 == 1U)) && ((d.K == 1U) || (d.B_s0 >= d.N));
   const bool o_ok =
       ((d.M == 1U) || (d.O_s0 == 1U)) && ((d.N == 1U) || (d.O_s1 >= d.M));
   // BLAS needs raw dense buffers. (Sparse storage has no such buffer, so it
@@ -153,10 +159,12 @@ static inline void cpu_real(const Tensor &a, const Tensor &b, Tensor &out) {
   const bool is_dense = (a.storage->stype == StorageType::REAL_CPU_DENSE) &&
                         (b.storage->stype == StorageType::REAL_CPU_DENSE) &&
                         (out.storage->stype == StorageType::REAL_CPU_DENSE);
-  if (is_dense && a_ok && b_ok && o_ok && (d.M > 0U) && (d.N > 0U) &&
-      (d.K > 0U)) {
-    const tcapint lda = (d.K == 1U) ? d.M : d.A_s1;
-    const tcapint ldb = (d.N == 1U) ? d.K : d.B_s1;
+  if (is_dense && (a_n || a_t) && (b_n || b_t) && o_ok && (d.M > 0U) &&
+      (d.N > 0U) && (d.K > 0U)) {
+    const tcapint lda =
+        a_n ? ((d.K == 1U) ? d.M : d.A_s1) : ((d.M == 1U) ? d.K : d.A_s0);
+    const tcapint ldb =
+        b_n ? ((d.N == 1U) ? d.K : d.B_s1) : ((d.K == 1U) ? d.N : d.B_s0);
     const tcapint ldc = (d.N == 1U) ? d.M : d.O_s1;
     // Get raw pointers to storage
     auto *a_store = static_cast<CpuRealStorage *>(a.storage.get());
@@ -168,7 +176,8 @@ static inline void cpu_real(const Tensor &a, const Tensor &b, Tensor &out) {
 #else
     cblas_dgemm(
 #endif
-        CblasColMajor, CblasNoTrans, CblasNoTrans,
+        CblasColMajor, a_n ? CblasNoTrans : CblasTrans,
+        b_n ? CblasNoTrans : CblasTrans,
         (blasint)d.M,                              // rows of A and C
         (blasint)d.N,                              // cols of B and C
         (blasint)d.K,                              // cols of A, rows of B
