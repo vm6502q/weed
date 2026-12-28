@@ -26,6 +26,7 @@ add_library (weed STATIC
     src/common/parallel_for.cpp
     src/modules/dropout.cpp
     src/modules/embedding.cpp
+    src/modules/gated_delta_net.cpp
     src/modules/gru.cpp
     src/modules/layernorm.cpp
     src/modules/learned_positional_encoding.cpp
@@ -255,6 +256,7 @@ install (FILES
     include/modules/dropout.hpp
     include/modules/embedding.hpp
     include/modules/flatten.hpp
+    include/modules/gated_delta_net.hpp
     include/modules/gru.hpp
     include/modules/learned_positional_encoding.hpp
     include/modules/linear.hpp

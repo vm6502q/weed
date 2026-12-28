@@ -422,6 +422,9 @@ TensorPtr MultiHeadAttention::forward(const TensorPtr x) {
   // (B, T, num_heads * head_dim)
   const symint attn_dim = (symint)num_heads * (symint)head_dim;
   out = Tensor::reshape(out, {B, T, attn_dim});
+  if (W_gate) {
+    out = out * Tensor::sigmoid(W_gate->forward(x));
+  }
   out = W_o->forward(out);
 
   return out;
@@ -443,6 +446,10 @@ void MultiHeadAttention::save(std::ostream &os) const {
   Serializer::write_bool(os, (bool)rope);
   if (rope) {
     rope->save(os);
+  }
+  if (mtype == MULTIHEAD_ATTENTION_GATED_T) {
+    Serializer::write_bool(os, (bool)q_norm);
+    W_gate->save(os);
   }
   if (q_norm) {
     q_norm->save(os);

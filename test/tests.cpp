@@ -22,6 +22,7 @@
 #include "autograd/sgd.hpp"
 #include "autograd/zero_grad.hpp"
 #include "modules/embedding.hpp"
+#include "modules/gated_delta_net.hpp"
 #include "modules/gru.hpp"
 #include "modules/learned_positional_encoding.hpp"
 #include "modules/linear.hpp"
@@ -2466,4 +2467,63 @@ TEST_CASE("test_mixture_of_experts") {
   }
 
   REQUIRE_THROWS(MixtureOfExperts(d, 8U, count, count + 1U));
+}
+
+TEST_CASE("test_gated_delta_net") {
+  const tcapint d = 6U, kh = 2U, vh = 4U, kd = 3U, vd = 5U, rows = 9U;
+  GatedDeltaNet m(d, kh, vh, kd, vd);
+  // A convolution that isn't trivial
+  std::vector<real1> cv(m.conv->get_size());
+  for (size_t i = 0U; i < cv.size(); ++i) {
+    cv[i] = R(((i * 29U) % 31U) / 15.0 - 1.0);
+  }
+  m.conv = std::make_shared<Parameter>(cv, m.conv->shape);
+  m.eval();
+  std::vector<real1> xv(rows * d);
+  for (size_t i = 0U; i < xv.size(); ++i) {
+    xv[i] = R(((i * 37U) % 101U) / 25.0 - 2.0);
+  }
+  auto slice = [&](const tcapint &begin, const tcapint &count) {
+    std::vector<real1> v(count * d);
+    for (tcapint j = 0U; j < d; ++j) {
+      for (tcapint t = 0U; t < count; ++t) {
+        v[t + j * count] = xv[begin + t + j * rows];
+      }
+    }
+    return std::make_shared<Tensor>(v, std::vector<tcapint>{1U, count, d},
+                                    false, TEST_DTAG);
+  };
+
+  const TensorPtr yt = m.forward(slice(0U, rows));
+  REQUIRE(yt->shape == std::vector<tcapint>{1U, rows, d});
+  REQUIRE(m.get_kv_cache_len() == rows);
+  const std::vector<real1_f> y = to_vector(yt);
+
+  // Any split of the tokens gives the same outputs.
+  for (const std::vector<tcapint> &parts :
+       {std::vector<tcapint>(rows, 1U), std::vector<tcapint>{2U, 5U, 2U}}) {
+    m.reset_cache();
+    tcapint begin = 0U;
+    for (const tcapint &count : parts) {
+      const std::vector<real1_f> p = to_vector(m.forward(slice(begin, count)));
+      for (tcapint t = 0U; t < count; ++t) {
+        for (tcapint j = 0U; j < d; ++j) {
+          REQUIRE(std::abs(p[t + j * count] - y[begin + t + j * rows]) < 1e-4);
+        }
+      }
+      begin += count;
+    }
+  }
+
+  // Through a file, and quantized (except for the two small projections)
+  std::stringstream ss;
+  m.save(ss);
+  const ModulePtr n = Module::load(ss);
+  n->eval();
+  REQUIRE(to_vector(n->forward(slice(0U, rows))) == y);
+  WeightFormat f(8, UNITARY_ROTATION, 3U);
+  n->convert_weights(f);
+  REQUIRE(f.converted == 3U);
+
+  REQUIRE_THROWS(GatedDeltaNet(d, 3U, 4U, kd, vd));
 }

@@ -12,6 +12,7 @@
 #pragma once
 
 #include "enums/activation_function_type.hpp"
+#include "modules/gated_delta_net.hpp"
 #include "modules/multihead_attention.hpp"
 #include "modules/rms_norm.hpp"
 #include "modules/rope.hpp"
@@ -26,6 +27,8 @@ struct QwenDecoderLayer : public Module {
   tcapint num_heads;
   tcapint num_kv_heads;
   MultiHeadAttentionPtr self_attn;
+  // In place of self_attn, for most layers of Qwen3.5 and later
+  GatedDeltaNetPtr linear_attn;
   ModulePtr mlp; // SwiGLU, or MixtureOfExperts
   RMSNormPtr input_layernorm;
   RMSNormPtr post_attention_layernorm;
@@ -51,9 +54,16 @@ struct QwenDecoderLayer : public Module {
     _register_params();
   }
 
+  /**
+   * The part that combines tokens: either self_attn or linear_attn
+   */
+  ModulePtr mixer() const {
+    return linear_attn ? ModulePtr(linear_attn) : ModulePtr(self_attn);
+  }
+
   void _register_params() {
     param_vector.clear();
-    auto p = self_attn->parameters();
+    auto p = mixer()->parameters();
     auto m = mlp->parameters();
     auto w1 = input_layernorm->parameters();
     auto w2 = post_attention_layernorm->parameters();
@@ -64,7 +74,7 @@ struct QwenDecoderLayer : public Module {
   }
 
   void train() override {
-    self_attn->train();
+    mixer()->train();
     mlp->train();
     input_layernorm->train();
     post_attention_layernorm->train();
@@ -73,7 +83,7 @@ struct QwenDecoderLayer : public Module {
     }
   }
   void eval() override {
-    self_attn->eval();
+    mixer()->eval();
     mlp->eval();
     input_layernorm->eval();
     post_attention_layernorm->eval();
@@ -83,35 +93,35 @@ struct QwenDecoderLayer : public Module {
   }
 
   void migrate_cpu() override {
-    self_attn->migrate_cpu();
+    mixer()->migrate_cpu();
     mlp->migrate_cpu();
     input_layernorm->migrate_cpu();
     post_attention_layernorm->migrate_cpu();
   }
   void migrate_gpu() override {
-    self_attn->migrate_gpu();
+    mixer()->migrate_gpu();
     mlp->migrate_gpu();
     input_layernorm->migrate_gpu();
     post_attention_layernorm->migrate_gpu();
   }
 
   void set_max_kv_seq_len(tcapint m) override {
-    self_attn->set_max_kv_seq_len(m);
+    mixer()->set_max_kv_seq_len(m);
   }
   void set_kv_rotation(RotationType t, uint64_t seed) override {
-    self_attn->set_kv_rotation(t, seed);
+    mixer()->set_kv_rotation(t, seed);
   }
 
   void convert_weights(WeightFormat &f) override {
-    self_attn->convert_weights(f);
+    mixer()->convert_weights(f);
     mlp->convert_weights(f);
     _register_params();
   }
 
-  void reset_cache() override { self_attn->reset_cache(); }
+  void reset_cache() override { mixer()->reset_cache(); }
 
   tcapint get_kv_cache_len() const override {
-    return self_attn->get_kv_cache_len();
+    return mixer()->get_kv_cache_len();
   }
 
   std::vector<ParameterPtr> parameters() override { return param_vector; }
@@ -119,7 +129,7 @@ struct QwenDecoderLayer : public Module {
   TensorPtr forward(const TensorPtr x) override {
     // Pre-norm + attention + residual
     TensorPtr residual = x;
-    TensorPtr h = self_attn->forward(input_layernorm->forward(x));
+    TensorPtr h = mixer()->forward(input_layernorm->forward(x));
     h = h + residual;
 
     // Pre-norm + FFN + residual

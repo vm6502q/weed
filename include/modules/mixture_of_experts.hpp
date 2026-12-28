@@ -28,6 +28,11 @@ struct MixtureOfExperts : public Module {
   LinearPtr router; // (hidden_size, number of experts)
   std::vector<SwiGLUPtr> experts;
 
+  // Optional: one more expert that every token uses (like for Qwen3.5), times
+  // the sigmoid of its own gate, (hidden_size, 1)
+  SwiGLUPtr shared_expert;
+  LinearPtr shared_gate;
+
   std::vector<ParameterPtr> param_vector;
 
   MixtureOfExperts() : Module(MIXTURE_OF_EXPERTS_T) {}
@@ -41,6 +46,20 @@ struct MixtureOfExperts : public Module {
       experts.push_back(
           std::make_shared<SwiGLU>(hidden_size_, intermediate_size));
     }
+    _register();
+  }
+
+  /**
+   * Set (or, with null pointers, remove) the expert that every token uses
+   */
+  void set_shared_expert(SwiGLUPtr e, LinearPtr gate) {
+    if (!e != !gate) {
+      throw std::invalid_argument("MixtureOfExperts needs both a shared expert "
+                                  "and its gate, or neither!");
+    }
+    shared_expert = e;
+    shared_gate = gate;
+    mtype = e ? MIXTURE_OF_EXPERTS_SHARED_T : MIXTURE_OF_EXPERTS_T;
     _register();
   }
 
@@ -62,6 +81,9 @@ struct MixtureOfExperts : public Module {
     // precision.)
     for (const SwiGLUPtr &e : experts) {
       e->convert_weights(f);
+    }
+    if (shared_expert) {
+      shared_expert->convert_weights(f);
     }
     _register();
   }

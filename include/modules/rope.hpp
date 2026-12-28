@@ -21,21 +21,27 @@ struct RoPE : public Module {
   tcapint head_dim;
   tcapint max_seq_len;
   real1_f base;
-  TensorPtr cos_table; // [max_seq_len, head_dim]
-  TensorPtr sin_table; // [max_seq_len, head_dim]
+  // Like for a head of this size: only the pairs (i, i + head_dim / 2) with
+  // i < rotary_dim / 2 are rotated, and the rest stay as they are. (This is
+  // head_dim, unless the model has "partial" rotary embeddings.)
+  tcapint rotary_dim;
   // [head_dim, head_dim] matrix form of _rotate_half(), for autograd (built
   // on first use in training mode; not serialized)
   TensorPtr rot_matrix;
 
   RoPE() : Module(ROPE_T) {}
   RoPE(const tcapint &head_dim_, const tcapint &max_seq_len_ = 2048U,
-       const real1_f &base_ = 10000.0f)
+       const real1_f &base_ = 10000.0f, const tcapint &rotary_dim_ = 0U)
       : Module(ROPE_T), head_dim(head_dim_), max_seq_len(max_seq_len_),
-        base(base_) {
-    _build_tables();
+        base(base_), rotary_dim(rotary_dim_ ? rotary_dim_ : head_dim_) {
+    if (rotary_dim > head_dim) {
+      throw std::invalid_argument("RoPE rotary_dim can't exceed head_dim!");
+    }
+    if (rotary_dim != head_dim) {
+      mtype = PARTIAL_ROPE_T;
+    }
   }
 
-  void _build_tables();
   TensorPtr _rotate_half(const TensorPtr x);
   TensorPtr forward(const TensorPtr x) override { return forward_at(x, 0U); }
   /**

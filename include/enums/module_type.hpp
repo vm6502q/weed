@@ -55,6 +55,10 @@ enum ModuleType {
   // MULTIHEAD_ATTENTION_T, followed by its query and key norms (like Qwen3)
   MULTIHEAD_ATTENTION_QK_NORM_T = 34,
   QUANTIZED_LINEAR_T = 35,
-  MIXTURE_OF_EXPERTS_T = 36
+  MIXTURE_OF_EXPERTS_T = 36,
+  GATED_DELTA_NET_T = 37,
+  MULTIHEAD_ATTENTION_GATED_T = 38,
+  PARTIAL_ROPE_T = 39,
+  MIXTURE_OF_EXPERTS_SHARED_T = 40
 };
 } // namespace Weed

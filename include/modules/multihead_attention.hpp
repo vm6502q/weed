@@ -87,6 +87,10 @@ struct MultiHeadAttention : public Module {
   RMSNormPtr q_norm;
   RMSNormPtr k_norm;
 
+  // Optional: multiply the output (before W_o) by the sigmoid of this
+  // projection (like for Qwen3.5). Set or remove it with set_output_gate().
+  LinearPtr W_gate;
+
   // KV cache — either float (kv_quant_bits==0) or quantized
   bool use_kv_cache;
   TensorPtr k_cache;
@@ -167,6 +171,9 @@ struct MultiHeadAttention : public Module {
       add(q_norm->parameters());
       add(k_norm->parameters());
     }
+    if (W_gate) {
+      add(W_gate->parameters());
+    }
   }
 
   /**
@@ -179,15 +186,36 @@ struct MultiHeadAttention : public Module {
     }
     q_norm = q;
     k_norm = k;
-    // Files without these norms keep the original format.
-    mtype = q ? MULTIHEAD_ATTENTION_QK_NORM_T : MULTIHEAD_ATTENTION_T;
+    _set_type();
     _register_params();
+  }
+
+  /**
+   * Set (or, with a null pointer, remove) the output gate, from d_model to
+   * num_heads * head_dim features
+   */
+  void set_output_gate(LinearPtr g) {
+    W_gate = g;
+    _set_type();
+    _register_params();
+  }
+
+  /**
+   * Choose the oldest file format that can hold all optional parts.
+   */
+  void _set_type() {
+    mtype = W_gate   ? MULTIHEAD_ATTENTION_GATED_T
+            : q_norm ? MULTIHEAD_ATTENTION_QK_NORM_T
+                     : MULTIHEAD_ATTENTION_T;
   }
 
   std::vector<ParameterPtr> parameters() override { return param_vector; }
 
   void train() override {
     W_q->train();
+    if (W_gate) {
+      W_gate->train();
+    }
     W_k->train();
     W_v->train();
     W_o->train();
@@ -201,6 +229,9 @@ struct MultiHeadAttention : public Module {
   }
   void eval() override {
     W_q->eval();
+    if (W_gate) {
+      W_gate->eval();
+    }
     W_k->eval();
     W_v->eval();
     W_o->eval();
@@ -241,6 +272,9 @@ struct MultiHeadAttention : public Module {
     convert_linear(W_k, f);
     convert_linear(W_v, f);
     convert_linear(W_o, f);
+    if (W_gate) {
+      convert_linear(W_gate, f);
+    }
     _register_params();
   }
 
@@ -262,6 +296,9 @@ struct MultiHeadAttention : public Module {
 
   void migrate_cpu() override {
     W_q->migrate_cpu();
+    if (W_gate) {
+      W_gate->migrate_cpu();
+    }
     W_k->migrate_cpu();
     W_v->migrate_cpu();
     W_o->migrate_cpu();
@@ -275,6 +312,9 @@ struct MultiHeadAttention : public Module {
   }
   void migrate_gpu() override {
     W_q->migrate_gpu();
+    if (W_gate) {
+      W_gate->migrate_gpu();
+    }
     W_k->migrate_gpu();
     W_v->migrate_gpu();
     W_o->migrate_gpu();

@@ -33,6 +33,16 @@ struct Linear : public Module {
   void migrate_gpu() override;
 
   TensorPtr forward(const TensorPtr x) override;
+  /**
+   * The product with a small matrix (without the bias), on the CPU and in this
+   * thread alone
+   *
+   * A BLAS library can wake all of its threads for this. They then keep
+   * spinning for a while, and get in the way of other threads.
+   *
+   * x is column-major, [rows, in_features]. The result is [out_features, rows].
+   */
+  std::vector<real1> forward_small(const real1 *x, const tcapint &rows) const;
   std::vector<ParameterPtr> parameters() override;
   /**
    * Serialize storage to ostream

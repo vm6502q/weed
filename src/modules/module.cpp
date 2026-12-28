@@ -15,6 +15,7 @@
 #include "modules/dropout.hpp"
 #include "modules/embedding.hpp"
 #include "modules/flatten.hpp"
+#include "modules/gated_delta_net.hpp"
 #include "modules/gelu.hpp"
 #include "modules/gru.hpp"
 #include "modules/layernorm.hpp"
@@ -111,6 +112,10 @@ ModulePtr Module::load(std::istream &is) {
 
     return s;
   }
+  case ModuleType::GATED_DELTA_NET_T: {
+    return GatedDeltaNet::load_delta_net(is);
+  }
+  case ModuleType::MIXTURE_OF_EXPERTS_SHARED_T:
   case ModuleType::MIXTURE_OF_EXPERTS_T: {
     MixtureOfExpertsPtr m = std::make_shared<MixtureOfExperts>();
     tcapint count;
@@ -121,6 +126,11 @@ ModulePtr Module::load(std::istream &is) {
     m->router = std::dynamic_pointer_cast<Linear>(Module::load(is));
     for (tcapint i = 0U; i < count; ++i) {
       m->experts.push_back(std::dynamic_pointer_cast<SwiGLU>(Module::load(is)));
+    }
+    if (mtype == ModuleType::MIXTURE_OF_EXPERTS_SHARED_T) {
+      m->shared_gate = std::dynamic_pointer_cast<Linear>(Module::load(is));
+      m->shared_expert = std::dynamic_pointer_cast<SwiGLU>(Module::load(is));
+      m->mtype = mtype;
     }
     m->_register();
 
@@ -239,15 +249,20 @@ ModulePtr Module::load(std::istream &is) {
     }
     return std::make_shared<Reshape>(shape);
   }
+  case ModuleType::PARTIAL_ROPE_T:
   case ModuleType::ROPE_T: {
-    RoPEPtr r = std::make_shared<RoPE>();
-    Serializer::read_tcapint(is, r->head_dim);
-    Serializer::read_tcapint(is, r->max_seq_len);
-    Serializer::read_real1_f(is, r->base);
-    r->_build_tables();
+    tcapint head_dim, max_seq_len, rotary_dim = 0U;
+    real1_f base;
+    Serializer::read_tcapint(is, head_dim);
+    Serializer::read_tcapint(is, max_seq_len);
+    Serializer::read_real1_f(is, base);
+    if (mtype == ModuleType::PARTIAL_ROPE_T) {
+      Serializer::read_tcapint(is, rotary_dim);
+    }
 
-    return r;
+    return std::make_shared<RoPE>(head_dim, max_seq_len, base, rotary_dim);
   }
+  case ModuleType::MULTIHEAD_ATTENTION_GATED_T:
   case ModuleType::MULTIHEAD_ATTENTION_QK_NORM_T:
   case ModuleType::MULTIHEAD_ATTENTION_T: {
     MultiHeadAttentionPtr m = std::make_shared<MultiHeadAttention>();
@@ -270,7 +285,12 @@ ModulePtr Module::load(std::istream &is) {
     if (has_rope) {
       m->rope = std::dynamic_pointer_cast<RoPE>(Module::load(is));
     }
-    if (mtype == ModuleType::MULTIHEAD_ATTENTION_QK_NORM_T) {
+    bool is_qk_norm = (mtype == ModuleType::MULTIHEAD_ATTENTION_QK_NORM_T);
+    if (mtype == ModuleType::MULTIHEAD_ATTENTION_GATED_T) {
+      Serializer::read_bool(is, is_qk_norm);
+      m->set_output_gate(std::dynamic_pointer_cast<Linear>(Module::load(is)));
+    }
+    if (is_qk_norm) {
       RMSNormPtr q_norm = std::dynamic_pointer_cast<RMSNorm>(Module::load(is));
       RMSNormPtr k_norm = std::dynamic_pointer_cast<RMSNorm>(Module::load(is));
       m->set_qk_norm(q_norm, k_norm);
@@ -321,8 +341,12 @@ ModulePtr Module::load(std::istream &is) {
     Serializer::read_tcapint(is, q->d_model);
     Serializer::read_tcapint(is, q->num_heads);
     Serializer::read_tcapint(is, q->num_kv_heads);
-    q->self_attn =
-        std::dynamic_pointer_cast<MultiHeadAttention>(Module::load(is));
+    const ModulePtr mixer = Module::load(is);
+    if (mixer->mtype == GATED_DELTA_NET_T) {
+      q->linear_attn = std::static_pointer_cast<GatedDeltaNet>(mixer);
+    } else {
+      q->self_attn = std::dynamic_pointer_cast<MultiHeadAttention>(mixer);
+    }
     q->mlp = Module::load(is);
     q->input_layernorm = std::dynamic_pointer_cast<RMSNorm>(Module::load(is));
     q->post_attention_layernorm =

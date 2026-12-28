@@ -30,7 +30,15 @@ void MixtureOfExperts::_register() {
         "MixtureOfExperts must use between 1 and all of its experts!");
   }
   param_vector = router->parameters();
-  for (const SwiGLUPtr &e : experts) {
+  if (shared_expert) {
+    const std::vector<ParameterPtr> p = shared_gate->parameters();
+    param_vector.insert(param_vector.end(), p.begin(), p.end());
+  }
+  std::vector<SwiGLUPtr> all = experts;
+  if (shared_expert) {
+    all.push_back(shared_expert);
+  }
+  for (const SwiGLUPtr &e : all) {
     const std::vector<ParameterPtr> p = e->parameters();
     param_vector.insert(param_vector.end(), p.begin(), p.end());
     for (const LinearPtr &l : {e->gate_proj, e->up_proj, e->down_proj}) {
@@ -46,24 +54,40 @@ void MixtureOfExperts::_register() {
 
 void MixtureOfExperts::train() {
   router->train();
+  if (shared_expert) {
+    shared_gate->train();
+    shared_expert->train();
+  }
   for (const SwiGLUPtr &e : experts) {
     e->train();
   }
 }
 void MixtureOfExperts::eval() {
   router->eval();
+  if (shared_expert) {
+    shared_gate->eval();
+    shared_expert->eval();
+  }
   for (const SwiGLUPtr &e : experts) {
     e->eval();
   }
 }
 void MixtureOfExperts::migrate_cpu() {
   router->migrate_cpu();
+  if (shared_expert) {
+    shared_gate->migrate_cpu();
+    shared_expert->migrate_cpu();
+  }
   for (const SwiGLUPtr &e : experts) {
     e->migrate_cpu();
   }
 }
 void MixtureOfExperts::migrate_gpu() {
   router->migrate_gpu();
+  if (shared_expert) {
+    shared_gate->migrate_gpu();
+    shared_expert->migrate_gpu();
+  }
   for (const SwiGLUPtr &e : experts) {
     e->migrate_gpu();
   }
@@ -97,46 +121,6 @@ static std::vector<real1> forward_quantized(const SwiGLU &e,
   return product(e.down_proj, h);
 }
 
-// The product with the router, [count, rows], from column-major input
-//
-// (A BLAS library can wake all of its threads for this. They then keep spinning
-// for a while, and get in the way of the threads of the experts.)
-static std::vector<real1> route(const Linear &router, const real1 *x,
-                                const tcapint &rows, const tcapint &count) {
-  constexpr tcapint LANES = 16U;
-  const tcapint d = router.in_features;
-  const TensorPtr wt = router.weight->cast(DeviceTag::CPU);
-  const TensorPtr wc = Tensor::contiguous(wt);
-  const real1 *w =
-      static_cast<CpuRealStorage *>(wc->storage.get())->data.get() + wc->offset;
-
-  std::vector<real1> out(rows * count);
-  std::vector<real1> row(d);
-  for (tcapint m = 0U; m < rows; ++m) {
-    for (tcapint k = 0U; k < d; ++k) {
-      row[k] = x[m + k * rows];
-    }
-    for (tcapint e = 0U; e < count; ++e) {
-      const real1 *we = w + e * d;
-      real1 acc[LANES] = {};
-      tcapint k = 0U;
-      for (; (k + LANES) <= d; k += LANES) {
-        for (tcapint l = 0U; l < LANES; ++l) {
-          acc[l] += we[k + l] * row[k + l];
-        }
-      }
-      for (; k < d; ++k) {
-        acc[0U] += we[k] * row[k];
-      }
-      for (tcapint l = 0U; l < LANES; ++l) {
-        out[e + m * count] += acc[l];
-      }
-    }
-  }
-
-  return out;
-}
-
 TensorPtr MixtureOfExperts::forward(const TensorPtr x) {
   if (x->requires_grad || router->weight->requires_grad) {
     throw std::domain_error("MixtureOfExperts is only for inference!");
@@ -148,7 +132,7 @@ TensorPtr MixtureOfExperts::forward(const TensorPtr x) {
 
   const tcapint count = experts.size();
   const std::vector<real1> logits =
-      route(*router, &(xs.data.get()[xc->offset]), rows, count);
+      router->forward_small(&(xs.data.get()[xc->offset]), rows);
 
   // For every expert, the rows that it gets, and their weights
   std::vector<std::vector<std::pair<tcapint, real1>>> jobs(count);
@@ -251,7 +235,21 @@ TensorPtr MixtureOfExperts::forward(const TensorPtr x) {
     }
   }
 
-  return std::make_shared<Tensor>(out, x->shape);
+  const TensorPtr y = std::make_shared<Tensor>(out, x->shape);
+  if (!shared_expert) {
+    return y;
+  }
+
+  std::vector<real1> g =
+      shared_gate->forward_small(&(xs.data.get()[xc->offset]), rows);
+  for (real1 &v : g) {
+    v = ONE_R1 / (ONE_R1 + (real1)std::exp(-v));
+  }
+  std::vector<tcapint> gate_shape = x->shape;
+  gate_shape.back() = 1U;
+
+  return y +
+         std::make_shared<Tensor>(g, gate_shape) * shared_expert->forward(x);
 }
 
 void MixtureOfExperts::save(std::ostream &os) const {
@@ -263,6 +261,10 @@ void MixtureOfExperts::save(std::ostream &os) const {
   router->save(os);
   for (const SwiGLUPtr &e : experts) {
     e->save(os);
+  }
+  if (shared_expert) {
+    shared_gate->save(os);
+    shared_expert->save(os);
   }
 }
 } // namespace Weed
