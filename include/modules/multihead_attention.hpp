@@ -18,6 +18,7 @@
 #include "modules/linear.hpp"
 #include "modules/rms_norm.hpp"
 #include "modules/rope.hpp"
+#include "modules/token_indexer.hpp"
 
 namespace Weed {
 /**
@@ -86,6 +87,10 @@ struct MultiHeadAttention : public Module {
   // Optional: multiply the output (before W_o) by the sigmoid of this
   // projection (like for Qwen3.5). Set or remove it with set_output_gate().
   LinearPtr W_gate;
+
+  // Optional: attend to only the best matching tokens of a long sequence (like
+  // for Qwen4). Set or remove it with set_indexer().
+  TokenIndexerPtr indexer;
 
   // KV cache — either float (kv_quant_bits==0) or quantized
   bool use_kv_cache;
@@ -170,6 +175,9 @@ struct MultiHeadAttention : public Module {
     if (W_gate) {
       add(W_gate->parameters());
     }
+    if (indexer) {
+      add(indexer->parameters());
+    }
   }
 
   /**
@@ -197,10 +205,25 @@ struct MultiHeadAttention : public Module {
   }
 
   /**
+   * Set (or, with a null pointer, remove) the token indexer, which also needs
+   * the output gate and rotary embeddings
+   */
+  void set_indexer(TokenIndexerPtr i) {
+    if (i && (!W_gate || !rope)) {
+      throw std::invalid_argument("MultiHeadAttention only supports a token "
+                                  "indexer with an output gate and RoPE!");
+    }
+    indexer = i;
+    _set_type();
+    _register_params();
+  }
+
+  /**
    * Choose the oldest file format that can hold all optional parts.
    */
   void _set_type() {
-    mtype = W_gate   ? MULTIHEAD_ATTENTION_GATED_T
+    mtype = indexer  ? MULTIHEAD_ATTENTION_INDEXED_T
+            : W_gate ? MULTIHEAD_ATTENTION_GATED_T
             : q_norm ? MULTIHEAD_ATTENTION_QK_NORM_T
                      : MULTIHEAD_ATTENTION_T;
   }
@@ -211,6 +234,11 @@ struct MultiHeadAttention : public Module {
     W_q->train();
     if (W_gate) {
       W_gate->train();
+    }
+    if (indexer) {
+      for (const ParameterPtr &p : indexer->parameters()) {
+        p->train();
+      }
     }
     W_k->train();
     W_v->train();
@@ -227,6 +255,11 @@ struct MultiHeadAttention : public Module {
     W_q->eval();
     if (W_gate) {
       W_gate->eval();
+    }
+    if (indexer) {
+      for (const ParameterPtr &p : indexer->parameters()) {
+        p->eval();
+      }
     }
     W_k->eval();
     W_v->eval();
@@ -271,6 +304,9 @@ struct MultiHeadAttention : public Module {
     if (W_gate) {
       convert_linear(W_gate, f);
     }
+    if (indexer) {
+      convert_linear(indexer->W_qk, f);
+    }
     _register_params();
   }
 
@@ -288,12 +324,18 @@ struct MultiHeadAttention : public Module {
     v_rotation = SeededRotation();
     k_qcache = QuantizedKVCache{};
     v_qcache = QuantizedKVCache{};
+    if (indexer) {
+      indexer->reset();
+    }
   }
 
   void migrate_cpu() override {
     W_q->migrate_cpu();
     if (W_gate) {
       W_gate->migrate_cpu();
+    }
+    if (indexer) {
+      indexer->W_qk->migrate_cpu();
     }
     W_k->migrate_cpu();
     W_v->migrate_cpu();
@@ -310,6 +352,9 @@ struct MultiHeadAttention : public Module {
     W_q->migrate_gpu();
     if (W_gate) {
       W_gate->migrate_gpu();
+    }
+    if (indexer) {
+      indexer->W_qk->migrate_gpu();
     }
     W_k->migrate_gpu();
     W_v->migrate_gpu();
@@ -334,16 +379,19 @@ private:
   void prepare_cache(const tcapint &B, const tcapint &T);
   /**
    * Attention with the quantized KV cache. The arguments are the outputs of
-   * the projections. The result has shape (B, T, num_heads * head_dim).
+   * the projections, and of TokenIndexer::select(). The result has shape
+   * (B, T, num_heads * head_dim).
    */
   TensorPtr attend_quantized(const TensorPtr &Q, const TensorPtr &K,
                              const TensorPtr &V, const tcapint &B,
-                             const tcapint &T);
+                             const tcapint &T,
+                             const std::vector<uint8_t> &flags);
   /**
    * Attention without a KV cache, or with one that isn't quantized
    */
   TensorPtr attend(TensorPtr Q, TensorPtr K, TensorPtr V, const symint &B,
-                   const symint &T, const bool &caching);
+                   const symint &T, const bool &caching,
+                   const std::vector<uint8_t> &flags);
 };
 typedef std::shared_ptr<MultiHeadAttention> MultiHeadAttentionPtr;
 } // namespace Weed

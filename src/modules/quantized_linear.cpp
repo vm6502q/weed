@@ -270,6 +270,14 @@ QuantizedLinear::forward_on_thread(const std::vector<real1> &x,
   return y;
 }
 
+std::vector<real1> QuantizedLinear::forward_on_cpu(const std::vector<real1> &x,
+                                                   const tcapint &rows) const {
+  std::vector<real1> y(rows * out_features);
+  cpu_matmul(rotate_input(x.data(), rows), rows, y, true);
+
+  return y;
+}
+
 void QuantizedLinear::cpu_matmul(const std::vector<real1> &x,
                                  const tcapint &rows, std::vector<real1> &y,
                                  const bool &is_parallel) const {

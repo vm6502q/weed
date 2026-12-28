@@ -13,7 +13,9 @@
 #include "common/simd_clones.hpp"
 #include "storage/all_storage.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace Weed {
 real1 *dense_data(const TensorPtr &x) {
@@ -87,9 +89,44 @@ void dense_rms_norm(const real1 *data, const real1 *weight, const tcapint &rows,
   }
 }
 
+#if WEED_FPPOW == 5
+// 1 + exp(-x), to float precision. (Unlike a call of std::exp(), the compiler
+// can vectorize this. The polynomial is from the Cephes library.)
+static inline real1 one_plus_exp_neg(const real1 &x_) {
+  const real1 x = -std::max((real1)-87.0f, std::min((real1)87.0f, x_));
+  const int32_t n = (int32_t)(x * 1.44269504f + ((x < ZERO_R1) ? -0.5f : 0.5f));
+  const real1 f = (real1)n;
+  const real1 r = (x - f * 0.693359375f) + f * 2.12194440e-4f;
+  real1 p = 1.9875691500e-4f;
+  p = p * r + 1.3981999507e-3f;
+  p = p * r + 8.3334519073e-3f;
+  p = p * r + 4.1665795894e-2f;
+  p = p * r + 1.6666665459e-1f;
+  p = p * r + 5.0000001201e-1f;
+  p = p * r * r + r + ONE_R1;
+  const int32_t bits = (n + 127) << 23;
+  real1 power;
+  std::memcpy(&power, &bits, sizeof(power));
+
+  return ONE_R1 + p * power;
+}
+#else
+static inline real1 one_plus_exp_neg(const real1 &x) {
+  return ONE_R1 + (real1)std::exp(-x);
+}
+#endif
+
+WEED_SIMD_CLONES
 void dense_gate(real1 *x, const real1 *gate, const size_t &n) {
   for (size_t i = 0U; i < n; ++i) {
-    x[i] /= ONE_R1 + (real1)std::exp(-gate[i]);
+    x[i] /= one_plus_exp_neg(gate[i]);
+  }
+}
+
+WEED_SIMD_CLONES
+void dense_sigmoid(real1 *x, const size_t &n) {
+  for (size_t i = 0U; i < n; ++i) {
+    x[i] = ONE_R1 / one_plus_exp_neg(x[i]);
   }
 }
 

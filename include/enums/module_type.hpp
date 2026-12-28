@@ -59,6 +59,13 @@ enum ModuleType {
   GATED_DELTA_NET_T = 37,
   MULTIHEAD_ATTENTION_GATED_T = 38,
   PARTIAL_ROPE_T = 39,
-  MIXTURE_OF_EXPERTS_SHARED_T = 40
+  MIXTURE_OF_EXPERTS_SHARED_T = 40,
+  // MULTIHEAD_ATTENTION_GATED_T, followed by its token indexer (like Qwen4)
+  MULTIHEAD_ATTENTION_INDEXED_T = 41,
+  HYPER_CONNECTION_T = 42,
+  HYPER_DECODER_LAYER_T = 43,
+  NGRAM_LAYER_T = 44,
+  // GATED_DELTA_NET_T, with sigmoid in place of SiLU for its output gate
+  GATED_DELTA_NET_SIGMOID_T = 45
 };
 } // namespace Weed

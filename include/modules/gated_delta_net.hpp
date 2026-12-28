@@ -67,6 +67,14 @@ struct GatedDeltaNet : public Module {
     return 2U * num_key_heads * key_dim + num_value_heads * value_dim;
   }
 
+  /**
+   * Is the output gate a sigmoid (like for Qwen4), rather than SiLU?
+   */
+  bool is_sigmoid_gate() const { return mtype == GATED_DELTA_NET_SIGMOID_T; }
+  void set_sigmoid_gate(const bool &s) {
+    mtype = s ? GATED_DELTA_NET_SIGMOID_T : GATED_DELTA_NET_T;
+  }
+
   std::vector<ParameterPtr> parameters() override;
   void train() override;
   void eval() override;

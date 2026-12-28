@@ -1,5 +1,5 @@
 cmake_minimum_required (VERSION 3.10)
-project (Weed VERSION 1.4.1 DESCRIPTION "Minimalist AI/ML inference and backprogation in the style of Qrack" LANGUAGES CXX)
+project (Weed VERSION 1.5.0 DESCRIPTION "Minimalist AI/ML inference and backprogation in the style of Qrack" LANGUAGES CXX)
 
 # Installation commands
 include (GNUInstallDirs)
@@ -28,6 +28,8 @@ add_library (weed STATIC
     src/modules/embedding.cpp
     src/modules/gated_delta_net.cpp
     src/modules/gru.cpp
+    src/modules/hyper_connection.cpp
+    src/modules/hyper_decoder_layer.cpp
     src/modules/layernorm.cpp
     src/modules/learned_positional_encoding.cpp
     src/modules/linear.cpp
@@ -36,12 +38,14 @@ add_library (weed STATIC
     src/modules/migrate_gpu.cpp
     src/modules/module.cpp
     src/modules/multihead_attention.cpp
+    src/modules/ngram_layer.cpp
     src/modules/positional_encoding.cpp
     src/modules/quantized_linear.cpp
     src/modules/rope.cpp
     src/modules/sequential.cpp
     src/modules/mixture_of_experts.cpp
     src/modules/swiglu.cpp
+    src/modules/token_indexer.cpp
     src/modules/transformer_encoder_layer.cpp
     src/modules/qwen_decoder_layer.cpp
     src/ops/abs.cpp

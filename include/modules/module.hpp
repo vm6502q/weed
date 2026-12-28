@@ -16,6 +16,8 @@
 #include "tensors/parameter.hpp"
 #include "tensors/symbol_tensor.hpp"
 
+#include <string>
+
 #if QRACK_AVAILABLE
 #include "qrack/qfactory.hpp"
 #endif
@@ -183,6 +185,12 @@ struct Module {
   virtual void set_seq_offset(tcapint o) {}
 
   /**
+   * Set the token ids of the next input, for modules inside of a model that use
+   * them again, after the embedding.
+   */
+  virtual void set_token_ids(const SymbolTensorPtr &ids) {}
+
+  /**
    * Serialize storage to ostream
    */
   virtual void save(std::ostream &) const;
@@ -190,6 +198,17 @@ struct Module {
    * Load serialized storage from istream
    */
   static ModulePtr load(std::istream &);
+  /**
+   * Load from a file. Very large lookup tables stay in the file, and are read
+   * from there when they are used, so don't change or delete it while the model
+   * is in use. (From an istream, everything is read into memory.)
+   */
+  static ModulePtr load_file(const std::string &path);
+  /**
+   * Save to a file. (This can safely replace the file that the model was loaded
+   * from: it is only replaced once the new one is complete.)
+   */
+  void save_file(const std::string &path) const;
   /**
    * Static helper function for module serialization to ostream
    */

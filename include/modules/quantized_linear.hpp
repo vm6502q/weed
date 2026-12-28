@@ -98,6 +98,11 @@ struct QuantizedLinear : public Linear {
    */
   std::vector<real1> forward_on_thread(const std::vector<real1> &x,
                                        const tcapint &rows) const;
+  /**
+   * The same, with several threads (if the matrix is large enough for that)
+   */
+  std::vector<real1> forward_on_cpu(const std::vector<real1> &x,
+                                    const tcapint &rows) const;
 
   void save(std::ostream &) const override;
   /**

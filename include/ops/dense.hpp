@@ -51,6 +51,11 @@ void dense_rms_norm(const real1 *data, const real1 *weight, const tcapint &rows,
 void dense_gate(real1 *x, const real1 *gate, const size_t &n);
 
 /**
+ * x = 1 / (1 + exp(-x)), for n elements
+ */
+void dense_sigmoid(real1 *x, const size_t &n);
+
+/**
  * Inner product
  */
 real1 dense_dot(const real1 *x, const real1 *y, const size_t &n);

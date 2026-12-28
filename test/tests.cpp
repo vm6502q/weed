@@ -10,6 +10,8 @@
 // See LICENSE.md in the project root or
 // https://www.gnu.org/licenses/lgpl-3.en.html for details.
 
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 
@@ -24,6 +26,7 @@
 #include "modules/embedding.hpp"
 #include "modules/gated_delta_net.hpp"
 #include "modules/gru.hpp"
+#include "modules/hyper_decoder_layer.hpp"
 #include "modules/learned_positional_encoding.hpp"
 #include "modules/linear.hpp"
 #include "modules/lstm.hpp"
@@ -33,6 +36,7 @@
 #include "modules/qwen_decoder_layer.hpp"
 #include "modules/sequential.hpp"
 #include "modules/transformer_encoder_layer.hpp"
+#include "ops/dense.hpp"
 #include "ops/triu_fill.hpp"
 #include "storage/all_storage.hpp"
 #include "tensors/complex_scalar.hpp"
@@ -2600,4 +2604,359 @@ TEST_CASE("test_gated_delta_net") {
   REQUIRE(f.converted == 3U);
 
   REQUIRE_THROWS(GatedDeltaNet(d, 3U, 4U, kd, vd));
+}
+
+// Any split of the tokens gives the same outputs as all of them at once.
+static void check_splits(Module &m, const std::vector<symint> &ids,
+                         const std::vector<real1> &xv, const tcapint &B,
+                         const tcapint &T, const tcapint &d) {
+  const auto run = [&](const tcapint &begin, const tcapint &count) {
+    std::vector<real1> v(B * count * d);
+    std::vector<symint> i(B * count);
+    for (tcapint t = 0U; t < count; ++t) {
+      for (tcapint b = 0U; b < B; ++b) {
+        i[b + B * t] = ids[b + B * (begin + t)];
+        for (tcapint j = 0U; j < d; ++j) {
+          v[b + B * (t + count * j)] = xv[b + B * (begin + t + T * j)];
+        }
+      }
+    }
+    m.set_token_ids(std::make_shared<SymbolTensor>(
+        i, std::vector<tcapint>{B, count}, TEST_DTAG));
+    return to_vector(m.forward(std::make_shared<Tensor>(
+        v, std::vector<tcapint>{B, count, d}, false, TEST_DTAG)));
+  };
+  m.reset_cache();
+  const std::vector<real1_f> y = run(0U, T);
+  const tcapint features = y.size() / (B * T);
+  for (const std::vector<tcapint> &parts :
+       {std::vector<tcapint>(T, 1U), std::vector<tcapint>{3U, 1U, T - 4U}}) {
+    m.reset_cache();
+    tcapint begin = 0U;
+    for (const tcapint &count : parts) {
+      const std::vector<real1_f> p = run(begin, count);
+      for (tcapint j = 0U; j < features; ++j) {
+        for (tcapint t = 0U; t < count; ++t) {
+          for (tcapint b = 0U; b < B; ++b) {
+            REQUIRE(std::abs(p[b + B * (t + count * j)] -
+                             y[b + B * (begin + t + T * j)]) < 1e-4);
+          }
+        }
+      }
+      begin += count;
+    }
+  }
+  m.reset_cache();
+}
+
+static std::vector<real1> some_values(const size_t &n, const size_t &step) {
+  std::vector<real1> v(n);
+  for (size_t i = 0U; i < n; ++i) {
+    v[i] = R(((i * step) % 101U) / 25.0 - 2.0);
+  }
+
+  return v;
+}
+
+static NgramLayerPtr make_ngram_layer(const tcapint &d,
+                                      const tcapint &streams) {
+  const tcapint width = streams * d;
+  NgramLayerPtr m = std::make_shared<NgramLayer>();
+  m->d_model = d;
+  m->streams = streams;
+  m->ngram_size = 3U;
+  m->heads_per_ngram = 2U;
+  m->separator = 7;
+  m->conv_size = 2U;
+  m->eps = 1e-6f;
+  // (Large enough to overflow)
+  m->multipliers = {4611686018427387905, 3074457345618258603,
+                    6148914691236517205};
+  m->sizes = {11, 13, 17, 19};
+  m->offsets = {0, 11, 24, 41};
+  m->table = std::make_shared<RowTable>(5U, some_values(60U * 5U, 37U));
+  m->W_key = std::make_shared<Linear>(20U, width, false);
+  m->W_value = std::make_shared<Linear>(20U, d, false);
+  const std::vector<real1> ones(width, ONE_R1);
+  m->norm_key = std::make_shared<Parameter>(ones, std::vector<tcapint>{width});
+  m->norm_query =
+      std::make_shared<Parameter>(ones, std::vector<tcapint>{width});
+  m->norm_conv = std::make_shared<Parameter>(ones, std::vector<tcapint>{width});
+  m->conv = std::make_shared<Parameter>(some_values(2U * width, 29U),
+                                        std::vector<tcapint>{2U, width});
+  m->check();
+  m->eval();
+
+  return m;
+}
+
+TEST_CASE("test_ngram_hash") {
+  const NgramLayerPtr m = make_ngram_layer(4U, 2U);
+  // The rows for a sequence with a separator (7) in the middle
+  const std::vector<symint> ids{3, 5, 7, 5, 3, 3};
+  const std::vector<tcapint> all = m->hash(ids, 1U, 6U);
+  REQUIRE(all.size() == 24U);
+  // From arithmetic with wide integers, in Python
+  REQUIRE(std::vector<tcapint>(all.begin(), all.begin() + 12U) ==
+          std::vector<tcapint>{2U, 13U, 25U, 48U, 0U, 11U, 38U, 53U, 7U, 20U,
+                               24U, 55U});
+  // Tokens after a separator don't depend on what came before it.
+  m->reset_cache();
+  const std::vector<tcapint> tail =
+      m->hash(std::vector<symint>{5, 3, 3}, 1U, 3U);
+  REQUIRE(tail == std::vector<tcapint>(all.begin() + 12U, all.end()));
+  // The last tokens are kept between calls.
+  m->reset_cache();
+  std::vector<tcapint> steps;
+  for (const symint &i : ids) {
+    const std::vector<tcapint> r = m->hash(std::vector<symint>{i}, 1U, 1U);
+    steps.insert(steps.end(), r.begin(), r.end());
+  }
+  REQUIRE(steps == all);
+}
+
+TEST_CASE("test_row_table") {
+  const tcapint dim = 3U, rows = 4U;
+  const std::vector<real1> v = some_values(rows * dim, 37U);
+  // In front of a table with 8 bits, and one with 16
+  std::stringstream ss;
+  RowTable(dim, v).save(ss);
+  const auto put = [&ss](const void *p, const size_t &n) {
+    ss.write(reinterpret_cast<const char *>(p), (std::streamsize)n);
+  };
+  const tcapint two = 2U;
+  for (const symint bits : {8, 16}) {
+    put(&two, sizeof(two));
+    put(&dim, sizeof(dim));
+    put(&bits, sizeof(bits));
+    for (int r = 0; r < 2; ++r) {
+      if (bits == 8) {
+        const float scale = 0.5f + r;
+        const int8_t c[3U] = {-4, 0, 6};
+        put(&scale, sizeof(scale));
+        put(c, sizeof(c));
+      } else {
+        const uint16_t c[3U] = {0x3f80U, 0xc000U, (uint16_t)(0x4040U + r)};
+        put(c, sizeof(c));
+      }
+    }
+  }
+  const std::string path = "weed_test_row_table.bin";
+  {
+    std::ofstream o(path, std::ios::out | std::ios::binary);
+    o << ss.str();
+  }
+
+  for (const bool is_file : {false, true}) {
+    std::ifstream f(path, std::ios::in | std::ios::binary);
+    std::unique_ptr<RowTable::FileScope> scope;
+    if (is_file) {
+      scope.reset(new RowTable::FileScope(path));
+    }
+    std::istream &is = is_file ? (std::istream &)f : (std::istream &)ss;
+    const RowTablePtr t = RowTable::load(is);
+    const std::vector<real1> r = t->read({3U, 0U, 3U});
+    for (tcapint j = 0U; j < dim; ++j) {
+      REQUIRE(r[j] == v[3U * dim + j]);
+      REQUIRE(r[dim + j] == v[j]);
+      REQUIRE(r[2U * dim + j] == v[3U * dim + j]);
+    }
+    REQUIRE_THROWS(t->read({rows}));
+    REQUIRE(RowTable::load(is)->read({1U}) ==
+            std::vector<real1>{R(-6.0), R(0.0), R(9.0)});
+    REQUIRE(RowTable::load(is)->read({1U}) ==
+            std::vector<real1>{R(1.0), R(-2.0), R(3.015625)});
+    // Copy from the file
+    std::stringstream copy;
+    t->save(copy);
+    REQUIRE(RowTable::load(copy.seekg(0)));
+  }
+  std::remove(path.c_str());
+}
+
+TEST_CASE("test_token_indexer") {
+  const tcapint B = 2U, T = 11U, d = 6U, heads = 2U, hd = 8U;
+  const tcapint budget = 4U, group = 2U;
+  const RoPE rope(16U, 64U, 10000.0f, 4U);
+  TokenIndexer m(d, heads, hd, budget, group);
+  const tcapint width = (heads + 1U) * hd;
+  const std::vector<real1> v = some_values(B * T * width, 37U);
+  const TensorPtr all =
+      std::make_shared<Tensor>(v, std::vector<tcapint>{B, T, width});
+  const std::vector<uint8_t> f = m.select(all, rope, B, T);
+  REQUIRE(f.size() == (B * T * T));
+  for (tcapint b = 0U; b < B; ++b) {
+    for (tcapint t = 0U; t < T; ++t) {
+      const uint8_t *row = f.data() + T * (t + T * b);
+      const tcapint complete = ((t + 1U) / group) * group;
+      // At most the budget, in whole groups, and then everything after the last
+      // complete group
+      tcapint count = 0U;
+      for (tcapint p = 0U; p < complete; ++p) {
+        count += row[p];
+        REQUIRE(row[p] == row[p - (p % group)]);
+      }
+      REQUIRE(count == std::min(budget, complete));
+      for (tcapint p = complete; p < T; ++p) {
+        REQUIRE(row[p] == ((p <= t) ? 1U : 0U));
+      }
+    }
+  }
+
+  // One token at a time
+  m.reset();
+  for (tcapint t = 0U; t < T; ++t) {
+    const std::vector<uint8_t> s =
+        m.select(Tensor::contiguous(Tensor::slice(all, 1, t, 1U)), rope, B, 1U);
+    // (Up to the budget, there is nothing to choose.)
+    REQUIRE(s.empty() == (((t + 1U) / group) <= (budget / group)));
+    for (tcapint b = 0U; !s.empty() && (b < B); ++b) {
+      for (tcapint p = 0U; p <= t; ++p) {
+        REQUIRE(s[p + (t + 1U) * b] == f[p + T * (t + T * b)]);
+      }
+    }
+  }
+
+  REQUIRE_THROWS(TokenIndexer(d, heads, hd, 5U, group));
+}
+
+TEST_CASE("test_indexed_attention") {
+  const tcapint B = 2U, T = 12U, d = 32U, heads = 4U, hd = 16U;
+  MultiHeadAttention m(d, heads, 2U, hd, TEST_DTAG,
+                       std::make_shared<RoPE>(hd, 64U, 10000.0f, 8U), 0.0f, -1,
+                       true, 0);
+  m.set_qk_norm(std::make_shared<RMSNorm>(hd), std::make_shared<RMSNorm>(hd));
+  REQUIRE_THROWS(
+      m.set_indexer(std::make_shared<TokenIndexer>(d, 2U, 12U, 4U, 2U)));
+  m.set_output_gate(std::make_shared<Linear>(d, heads * hd, false));
+  m.eval();
+  const std::vector<real1> xv = some_values(B * T * d, 37U);
+  const TensorPtr x = std::make_shared<Tensor>(
+      xv, std::vector<tcapint>{B, T, d}, false, TEST_DTAG);
+  const std::vector<real1_f> dense = to_vector(m.forward(x));
+  m.reset_cache();
+  const auto distance = [](const std::vector<real1_f> &a,
+                           const std::vector<real1_f> &b) {
+    real1_f e = 0.0f;
+    for (size_t i = 0U; i < a.size(); ++i) {
+      e = std::max(e, std::abs(a[i] - b[i]));
+    }
+    return e;
+  };
+
+  // With a large budget, it changes nothing.
+  m.set_indexer(std::make_shared<TokenIndexer>(d, 2U, 12U, 12U, 2U));
+  m.eval();
+  REQUIRE(m.mtype == MULTIHEAD_ATTENTION_INDEXED_T);
+  REQUIRE(distance(to_vector(m.forward(x)), dense) < 1e-5);
+  m.reset_cache();
+
+  m.set_indexer(std::make_shared<TokenIndexer>(d, 2U, 12U, 4U, 2U));
+  m.eval();
+  const std::vector<real1_f> y = to_vector(m.forward(x));
+  REQUIRE(distance(y, dense) > 1e-3);
+  const std::vector<symint> ids(B * T, 0);
+  // With an exact KV cache, and with a quantized one (which is still exact for
+  // this few tokens), and then without any
+  check_splits(m, ids, xv, B, T, d);
+  m.kv_quant_bits = 8;
+  REQUIRE(distance(to_vector(m.forward(x)), y) < 1e-4);
+  check_splits(m, ids, xv, B, T, d);
+  std::stringstream ss;
+  m.save(ss);
+  const ModulePtr n = Module::load(ss);
+  n->eval();
+  REQUIRE(distance(to_vector(n->forward(x)), y) < 1e-4);
+  m.use_kv_cache = false;
+  REQUIRE(distance(to_vector(m.forward(x)), y) < 1e-4);
+  REQUIRE(distance(to_vector(m.forward(x)), y) < 1e-4);
+}
+
+TEST_CASE("test_hyper_decoder_layer") {
+  const tcapint B = 2U, T = 9U, d = 12U, streams = 3U, rank = 5U;
+  HyperDecoderLayer m(std::make_shared<HyperConnection>(d, streams, rank),
+                      std::make_shared<GatedDeltaNet>(d, 2U, 4U, 3U, 5U),
+                      std::make_shared<HyperConnection>(d, streams, rank),
+                      std::make_shared<SwiGLU>(d, 20U),
+                      make_ngram_layer(d, streams));
+  static_cast<GatedDeltaNet *>(m.mixer.get())->set_sigmoid_gate(true);
+  m.eval();
+  const std::vector<real1> xv = some_values(B * T * d, 37U);
+  std::vector<symint> ids(B * T);
+  for (size_t i = 0U; i < ids.size(); ++i) {
+    ids[i] = (symint)((i * 5U) % 9U);
+  }
+  check_splits(m, ids, xv, B, T, d);
+
+  const TensorPtr x = std::make_shared<Tensor>(
+      xv, std::vector<tcapint>{B, T, d}, false, TEST_DTAG);
+  const SymbolTensorPtr i = std::make_shared<SymbolTensor>(
+      ids, std::vector<tcapint>{B, T}, TEST_DTAG);
+  m.set_token_ids(i);
+  const TensorPtr yt = m.forward(x);
+  REQUIRE(yt->shape == std::vector<tcapint>{B, T, streams * d});
+  const std::vector<real1_f> y = to_vector(yt);
+  // The ids are needed for every call.
+  REQUIRE_THROWS(m.forward(x));
+
+  // The first layer copies its input to every stream.
+  std::vector<real1> copies;
+  for (tcapint s = 0U; s < streams; ++s) {
+    copies.insert(copies.end(), xv.begin(), xv.end());
+  }
+  m.reset_cache();
+  m.set_token_ids(i);
+  REQUIRE(to_vector(m.forward(std::make_shared<Tensor>(
+              copies, std::vector<tcapint>{B, T, streams * d}, false,
+              TEST_DTAG))) == y);
+
+  // Through a file, which can be replaced while its table is in use
+  const std::string path = "weed_test_hyper.weed";
+  m.save_file(path);
+  ModulePtr n = Module::load_file(path);
+#if !defined(_WIN32)
+  n->save_file(path);
+  n = Module::load_file(path);
+#endif
+  n->eval();
+  n->set_token_ids(i);
+  REQUIRE(to_vector(n->forward(x)) == y);
+  n->reset_cache();
+  WeightFormat f(8, UNITARY_ROTATION, 3U);
+  n->convert_weights(f);
+  // Two for the table's features, two for each connection, three for the
+  // GatedDeltaNet, and three for the SwiGLU
+  REQUIRE(f.converted == 12U);
+  n->set_token_ids(i);
+  const std::vector<real1_f> q = to_vector(n->forward(x));
+  real1_f error = 0.0f, size = 0.0f;
+  for (size_t k = 0U; k < y.size(); ++k) {
+    error += (q[k] - y[k]) * (q[k] - y[k]);
+    size += y[k] * y[k];
+  }
+  REQUIRE(std::sqrt(error / size) < 0.03);
+  n = nullptr;
+  std::remove(path.c_str());
+
+  // The end of a model
+  HyperConnection last(d, streams, rank, false);
+  last.eval();
+  REQUIRE(last.forward(yt)->shape == std::vector<tcapint>{B, T, d});
+  REQUIRE_THROWS(last.forward(x));
+}
+
+TEST_CASE("test_dense_sigmoid") {
+  std::vector<real1> v, g;
+  for (int i = -2000; i <= 2000; ++i) {
+    v.push_back(R(i * 0.05));
+  }
+  g = v;
+  std::vector<real1> x(v.size(), R(2.0));
+  dense_gate(x.data(), g.data(), g.size());
+  dense_sigmoid(v.data(), v.size());
+  for (size_t i = 0U; i < v.size(); ++i) {
+    const double e = 1.0 / (1.0 + std::exp(-(double)g[i]));
+    REQUIRE(std::abs((double)v[i] - e) <= (4e-7 * e + 1e-37));
+    REQUIRE(std::abs((double)x[i] - 2.0 * e) <= (8e-7 * e + 1e-37));
+  }
 }

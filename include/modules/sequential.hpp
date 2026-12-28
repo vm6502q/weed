@@ -96,6 +96,12 @@ struct Sequential : public Module {
     }
   }
 
+  void set_token_ids(const SymbolTensorPtr &ids) override {
+    for (const ModulePtr &m : layers) {
+      m->set_token_ids(ids);
+    }
+  }
+
   /**
    * Tell positional encodings how many tokens are already in the KV cache,
    * since (with a KV cache) forward() is only passed the new tokens.
@@ -121,6 +127,7 @@ struct Sequential : public Module {
       return std::make_shared<Tensor>();
     }
     sync_seq_offset();
+    set_token_ids(x);
     TensorPtr tmp = layers[0]->forward(x);
     for (size_t i = 1U; i < layers.size(); ++i) {
       tmp = layers[i]->forward(tmp);

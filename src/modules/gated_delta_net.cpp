@@ -207,6 +207,7 @@ TensorPtr GatedDeltaNet::forward(const TensorPtr x) {
 
   const real1 q_scale = (real1)(ONE_R1_F / std::sqrt((real1_f)key_dim));
   const tcapint heads_per_key = num_value_heads / num_key_heads;
+  const bool is_sigmoid = is_sigmoid_gate();
   std::vector<real1> out(rows * out_features);
 
   // One value head of one sequence. (These are all independent.)
@@ -262,7 +263,10 @@ TensorPtr GatedDeltaNet::forward(const TensorPtr x) {
           (real1)(ONE_R1_F / std::sqrt(sqr / (real1_f)value_dim + eps));
       for (tcapint j = 0U; j < value_dim; ++j) {
         const tcapint i = b + B * (t + T * (h * value_dim + j));
-        out[i] = s * nw[j] * y[j] * silu(gate[i]);
+        const real1 g = is_sigmoid
+                            ? ONE_R1 / (ONE_R1 + (real1)std::exp(-gate[i]))
+                            : silu(gate[i]);
+        out[i] = s * nw[j] * y[j] * g;
       }
     }
   };

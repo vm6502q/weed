@@ -18,6 +18,8 @@
 #include "modules/gated_delta_net.hpp"
 #include "modules/gelu.hpp"
 #include "modules/gru.hpp"
+#include "modules/hyper_connection.hpp"
+#include "modules/hyper_decoder_layer.hpp"
 #include "modules/layernorm.hpp"
 #include "modules/learned_positional_encoding.hpp"
 #include "modules/linear.hpp"
@@ -31,6 +33,7 @@
 #include "modules/min.hpp"
 #include "modules/mixture_of_experts.hpp"
 #include "modules/multihead_attention.hpp"
+#include "modules/ngram_layer.hpp"
 #include "modules/positional_encoding.hpp"
 #include "modules/quantized_linear.hpp"
 #include "modules/qwen_decoder_layer.hpp"
@@ -52,10 +55,47 @@
 #include "storage/cpu_real_storage.hpp"
 #endif
 
+#include <cstdio>
+#include <fstream>
+
 namespace Weed {
 void Module::save(std::ostream &os) const {
   write_module_type(os, mtype);
   // Needs the inheriting struct to do the rest
+}
+
+ModulePtr Module::load_file(const std::string &path) {
+  // Model files are binary. (Text mode corrupts them on Windows.)
+  std::ifstream i(path, std::ios::in | std::ios::binary);
+  if (!i.is_open()) {
+    throw std::invalid_argument("Can't open model file: " + path);
+  }
+  const RowTable::FileScope scope(path);
+
+  return load(i);
+}
+
+void Module::save_file(const std::string &path) const {
+  const std::string part = path + ".part";
+  {
+    std::ofstream o(part, std::ios::out | std::ios::binary);
+    if (!o.is_open()) {
+      throw std::invalid_argument("Can't open model file: " + part);
+    }
+    save(o);
+    o.close();
+    if (!o) {
+      std::remove(part.c_str());
+      throw std::runtime_error("Can't write model file: " + part);
+    }
+  }
+  // (Windows doesn't replace an existing file, and it refuses to remove one
+  // that is in use.)
+  if (std::rename(part.c_str(), path.c_str()) &&
+      (std::remove(path.c_str()) || std::rename(part.c_str(), path.c_str()))) {
+    throw std::runtime_error(
+        "Can't replace the model file, so the new one is " + part);
+  }
 }
 
 ModulePtr Module::load(std::istream &is) {
@@ -112,8 +152,21 @@ ModulePtr Module::load(std::istream &is) {
 
     return s;
   }
+  case ModuleType::GATED_DELTA_NET_SIGMOID_T:
   case ModuleType::GATED_DELTA_NET_T: {
-    return GatedDeltaNet::load_delta_net(is);
+    const ModulePtr m = GatedDeltaNet::load_delta_net(is);
+    m->mtype = mtype;
+
+    return m;
+  }
+  case ModuleType::HYPER_CONNECTION_T: {
+    return HyperConnection::load_hyper(is);
+  }
+  case ModuleType::HYPER_DECODER_LAYER_T: {
+    return HyperDecoderLayer::load_layer(is);
+  }
+  case ModuleType::NGRAM_LAYER_T: {
+    return NgramLayer::load_ngram(is);
   }
   case ModuleType::MIXTURE_OF_EXPERTS_SHARED_T:
   case ModuleType::MIXTURE_OF_EXPERTS_T: {
@@ -262,6 +315,7 @@ ModulePtr Module::load(std::istream &is) {
 
     return std::make_shared<RoPE>(head_dim, max_seq_len, base, rotary_dim);
   }
+  case ModuleType::MULTIHEAD_ATTENTION_INDEXED_T:
   case ModuleType::MULTIHEAD_ATTENTION_GATED_T:
   case ModuleType::MULTIHEAD_ATTENTION_QK_NORM_T:
   case ModuleType::MULTIHEAD_ATTENTION_T: {
@@ -286,7 +340,8 @@ ModulePtr Module::load(std::istream &is) {
       m->rope = std::dynamic_pointer_cast<RoPE>(Module::load(is));
     }
     bool is_qk_norm = (mtype == ModuleType::MULTIHEAD_ATTENTION_QK_NORM_T);
-    if (mtype == ModuleType::MULTIHEAD_ATTENTION_GATED_T) {
+    if ((mtype == ModuleType::MULTIHEAD_ATTENTION_GATED_T) ||
+        (mtype == ModuleType::MULTIHEAD_ATTENTION_INDEXED_T)) {
       Serializer::read_bool(is, is_qk_norm);
       m->set_output_gate(std::dynamic_pointer_cast<Linear>(Module::load(is)));
     }
@@ -294,6 +349,9 @@ ModulePtr Module::load(std::istream &is) {
       RMSNormPtr q_norm = std::dynamic_pointer_cast<RMSNorm>(Module::load(is));
       RMSNormPtr k_norm = std::dynamic_pointer_cast<RMSNorm>(Module::load(is));
       m->set_qk_norm(q_norm, k_norm);
+    }
+    if (mtype == ModuleType::MULTIHEAD_ATTENTION_INDEXED_T) {
+      m->set_indexer(TokenIndexer::load(is));
     }
     m->_register_params();
 
@@ -342,7 +400,8 @@ ModulePtr Module::load(std::istream &is) {
     Serializer::read_tcapint(is, q->num_heads);
     Serializer::read_tcapint(is, q->num_kv_heads);
     const ModulePtr mixer = Module::load(is);
-    if (mixer->mtype == GATED_DELTA_NET_T) {
+    if ((mixer->mtype == GATED_DELTA_NET_T) ||
+        (mixer->mtype == GATED_DELTA_NET_SIGMOID_T)) {
       q->linear_attn = std::static_pointer_cast<GatedDeltaNet>(mixer);
     } else {
       q->self_attn = std::dynamic_pointer_cast<MultiHeadAttention>(mixer);

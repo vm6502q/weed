@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #if WEED_ENABLE_PTHREAD
 #include <future>
 #endif
@@ -184,6 +185,13 @@ TensorPtr MultiHeadAttention::forward(const TensorPtr x) {
   if (W_gate) {
     projections.push_back(W_gate);
   }
+  if (indexer) {
+    if (x->requires_grad || indexer->q_norm->requires_grad) {
+      throw std::domain_error(
+          "MultiHeadAttention with a token indexer is only for inference!");
+    }
+    projections.push_back(indexer->W_qk);
+  }
   const std::vector<TensorPtr> h = Linear::forward_many(x, projections);
   TensorPtr Q = h[0U];
   TensorPtr K = h[1U];
@@ -196,9 +204,20 @@ TensorPtr MultiHeadAttention::forward(const TensorPtr x) {
     prepare_cache((tcapint)B, (tcapint)T);
   }
 
+  std::vector<uint8_t> flags;
+  if (indexer) {
+    if (!caching) {
+      indexer->reset();
+    }
+    flags = indexer->select(h.back(), *rope, (tcapint)B, (tcapint)T);
+    if (!caching) {
+      indexer->reset();
+    }
+  }
+
   TensorPtr out = (caching && (kv_quant_bits > 0))
-                      ? attend_quantized(Q, K, V, (tcapint)B, (tcapint)T)
-                      : attend(Q, K, V, B, T, caching);
+                      ? attend_quantized(Q, K, V, (tcapint)B, (tcapint)T, flags)
+                      : attend(Q, K, V, B, T, caching, flags);
 
   // (B, T, num_heads * head_dim)
   if (W_gate) {
@@ -261,11 +280,9 @@ void MultiHeadAttention::prepare_cache(const tcapint &B, const tcapint &T) {
   }
 }
 
-TensorPtr MultiHeadAttention::attend_quantized(const TensorPtr &Q,
-                                               const TensorPtr &K,
-                                               const TensorPtr &V,
-                                               const tcapint &B,
-                                               const tcapint &T) {
+TensorPtr MultiHeadAttention::attend_quantized(
+    const TensorPtr &Q, const TensorPtr &K, const TensorPtr &V,
+    const tcapint &B, const tcapint &T, const std::vector<uint8_t> &flags) {
   const tcapint d = (tcapint)head_dim;
   const tcapint H = (tcapint)num_heads;
   const tcapint kv_heads = (tcapint)num_kv_heads;
@@ -343,7 +360,14 @@ TensorPtr MultiHeadAttention::attend_quantized(const TensorPtr &Q,
     const tcapint b = i % B;
     const tcapint kv = i / B;
     std::vector<real1> q(count * d), y(count * d, ZERO_R1), v(d);
-    std::vector<real1> w(count * total);
+    std::vector<real1> w(count * total,
+                         -std::numeric_limits<real1>::infinity());
+    // Does query n attend to position p?
+    const uint8_t *f = flags.empty() ? nullptr : (flags.data() + b * T * total);
+    const auto is_visible = [&](const tcapint &n, const tcapint &p) {
+      const tcapint t = n % T;
+      return (p <= (pos0 + t)) && (!f || f[p + t * total]);
+    };
     for (tcapint n = 0U; n < count; ++n) {
       real1 *qn = q.data() + n * d;
       get_row(qs, H, b, n % T, kv + kv_heads * (n / T), qn);
@@ -355,9 +379,12 @@ TensorPtr MultiHeadAttention::attend_quantized(const TensorPtr &Q,
     // Read every row of the cache only once, for all of the queries. A query
     // only attends to positions up to its own.
     for (tcapint p = 0U; p < total; ++p) {
+      if (f && (T == 1U) && !f[p]) {
+        continue;
+      }
       k_qcache.read_row(p * streams + i, v.data());
       for (tcapint n = 0U; n < count; ++n) {
-        if (p <= (pos0 + n % T)) {
+        if (is_visible(n, p)) {
           w[n * total + p] = scale * dense_dot(q.data() + n * d, v.data(), d);
         }
       }
@@ -376,9 +403,12 @@ TensorPtr MultiHeadAttention::attend_quantized(const TensorPtr &Q,
       }
     }
     for (tcapint p = 0U; p < total; ++p) {
+      if (f && (T == 1U) && !f[p]) {
+        continue;
+      }
       v_qcache.read_row(p * streams + i, v.data());
       for (tcapint n = 0U; n < count; ++n) {
-        if (p <= (pos0 + n % T)) {
+        if (is_visible(n, p)) {
           dense_axpy(w[n * total + p], v.data(), y.data() + n * d, d);
         }
       }
@@ -426,7 +456,8 @@ TensorPtr MultiHeadAttention::attend_quantized(const TensorPtr &Q,
 
 TensorPtr MultiHeadAttention::attend(TensorPtr Q, TensorPtr K, TensorPtr V,
                                      const symint &B, const symint &T,
-                                     const bool &caching) {
+                                     const bool &caching,
+                                     const std::vector<uint8_t> &flags) {
   Q = Tensor::reshape(Q, std::vector<symint>{B, T, num_heads, head_dim});
   K = Tensor::reshape(K, std::vector<symint>{B, T, num_kv_heads, head_dim});
   V = Tensor::reshape(V, std::vector<symint>{B, T, num_kv_heads, head_dim});
@@ -497,6 +528,24 @@ TensorPtr MultiHeadAttention::attend(TensorPtr Q, TensorPtr K, TensorPtr V,
     Weed::triu_fill(*mask, mask_val, ((tcapint)T_k - T_q) + 1U);
     scores = scores + mask;
   }
+  if (!flags.empty()) {
+    // The same choice of tokens, for every head
+    std::vector<real1> mask(B * num_heads * T * T_k, ZERO_R1);
+    for (size_t i = 0U; i < mask.size(); ++i) {
+      const size_t b = i % B;
+      const size_t tp = i / (B * num_heads);
+      const size_t t = tp % T;
+      const size_t p = tp / T;
+      // (Later tokens already have this from the causal mask.)
+      if ((p <= (size_t)(T_k - T) + t) && !flags[p + T_k * (t + T * b)]) {
+        mask[i] = (real1)mask_val;
+      }
+    }
+    scores =
+        scores + std::make_shared<Tensor>(
+                     mask, std::vector<tcapint>{(tcapint)B, (tcapint)num_heads,
+                                                (tcapint)T, (tcapint)T_k});
+  }
 
   K = nullptr;
   Kt = nullptr;
@@ -541,13 +590,16 @@ void MultiHeadAttention::save(std::ostream &os) const {
   if (rope) {
     rope->save(os);
   }
-  if (mtype == MULTIHEAD_ATTENTION_GATED_T) {
+  if (W_gate) {
     Serializer::write_bool(os, (bool)q_norm);
     W_gate->save(os);
   }
   if (q_norm) {
     q_norm->save(os);
     k_norm->save(os);
+  }
+  if (indexer) {
+    indexer->save(os);
   }
 }
 } // namespace Weed
