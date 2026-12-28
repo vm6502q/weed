@@ -12,12 +12,10 @@
 #include "modules/hyper_decoder_layer.hpp"
 #include "common/serializer.hpp"
 #include "ops/dense.hpp"
+#include "ops/dense_grad.hpp"
 
 namespace Weed {
 TensorPtr HyperDecoderLayer::forward(const TensorPtr x) {
-  if (x->requires_grad || mixer_connection->norm->requires_grad) {
-    throw std::domain_error("HyperDecoderLayer is only for inference!");
-  }
   const tcapint d = mixer_connection->d_model;
   const tcapint streams = mixer_connection->streams;
   if ((x->shape.size() != 3U) ||
@@ -25,6 +23,9 @@ TensorPtr HyperDecoderLayer::forward(const TensorPtr x) {
     throw std::invalid_argument("HyperDecoderLayer input must have shape "
                                 "[batch, tokens, d_model], or d_model for each "
                                 "stream!");
+  }
+  if (x->requires_grad || mixer_connection->norm->requires_grad) {
+    return forward_train(x);
   }
   const tcapint B = x->shape[0U];
   const tcapint T = x->shape[1U];
@@ -53,6 +54,43 @@ TensorPtr HyperDecoderLayer::forward(const TensorPtr x) {
 
   return std::make_shared<Tensor>(h, std::vector<tcapint>{B, T, streams * d},
                                   false, DeviceTag::CPU);
+}
+
+TensorPtr HyperDecoderLayer::forward_train(const TensorPtr &x) {
+  const tcapint d = mixer_connection->d_model;
+  const tcapint streams = mixer_connection->streams;
+  TensorPtr h = x;
+  if (x->shape[2U] == d) {
+    const std::vector<real1> v = to_heap(x);
+    std::vector<real1> copies;
+    copies.reserve(v.size() * streams);
+    for (tcapint s = 0U; s < streams; ++s) {
+      copies.insert(copies.end(), v.begin(), v.end());
+    }
+    h = dense_result(
+        copies, std::vector<tcapint>{x->shape[0U], x->shape[1U], streams * d},
+        {x},
+        [streams](const std::vector<real1> &dy,
+                  const std::vector<real1 *> &dx) {
+          const size_t n = dy.size() / streams;
+          for (size_t i = 0U; i < dy.size(); ++i) {
+            dx[0U][i % n] += dy[i];
+          }
+        });
+  }
+
+  if (ngram) {
+    h = ngram->forward(h);
+  }
+  const auto run = [&h](const HyperConnection &c, const ModulePtr &m) {
+    TensorPtr inject;
+    const TensorPtr y = m->forward(c.mix_result(h, &inject));
+    h = c.add_result(h, y, inject);
+  };
+  run(*mixer_connection, mixer);
+  run(*mlp_connection, mlp);
+
+  return h;
 }
 
 void HyperDecoderLayer::save(std::ostream &os) const {

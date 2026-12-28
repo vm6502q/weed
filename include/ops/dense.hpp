@@ -13,6 +13,8 @@
 
 #include "tensors/tensor.hpp"
 
+#include <functional>
+
 namespace Weed {
 /**
  * Fast paths for inference on dense, real tensors in general heap
@@ -27,6 +29,10 @@ namespace Weed {
  * like that in general heap and needs no gradient. Otherwise, null.
  */
 real1 *dense_data(const TensorPtr &x);
+/**
+ * The same, whether it needs a gradient or not
+ */
+real1 *dense_view(const Tensor &x);
 
 /**
  * Copy the elements of any real tensor to general heap, in column-major order.
@@ -54,6 +60,18 @@ void dense_gate(real1 *x, const real1 *gate, const size_t &n);
  * x = 1 / (1 + exp(-x)), for n elements
  */
 void dense_sigmoid(real1 *x, const size_t &n);
+
+/**
+ * Call a function for each of "jobs" independent indices. With "work" elements
+ * to process in all, this uses several threads if that is worth it.
+ */
+void dense_jobs(const tcapint &jobs, const tcapint &work,
+                const std::function<void(const tcapint &)> &fn);
+/**
+ * Call a function for parts of a range of n elements: (begin, end)
+ */
+void dense_parts(const size_t &n,
+                 const std::function<void(const size_t &, const size_t &)> &fn);
 
 /**
  * Inner product

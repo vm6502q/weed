@@ -12,6 +12,7 @@
 #pragma once
 
 #include "ops/commuting.hpp"
+#include "ops/dense_grad.hpp"
 #include "ops/in_place.hpp"
 #include "tensors/parameter.hpp"
 #include "tensors/real_scalar.hpp"
@@ -31,6 +32,14 @@ inline void sgd_step(const std::vector<ParameterPtr> &params, real1 lr) {
     // would be applied to that element once for every broadcast position.
     p->reset_broadcast();
     TensorPtr pg = p->grad;
+    if (!pg) {
+      // This step didn't use the parameter. (For example, no token might have
+      // been sent to an expert.)
+      continue;
+    }
+    if (dense_sgd(p, pg, lr)) {
+      continue;
+    }
     TensorPtr tmp = lr * pg;
     tmp->match_shape(p);
     const DeviceTag dtag = Tensor::get_dtag_by_presidence({p, tmp});

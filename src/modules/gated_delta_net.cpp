@@ -10,17 +10,15 @@
 // https://www.gnu.org/licenses/lgpl-3.0.en.html for details.
 
 #include "modules/gated_delta_net.hpp"
-#include "common/parallel_for.hpp"
 #include "common/serializer.hpp"
 #include "common/simd_clones.hpp"
 #include "ops/dense.hpp"
+#include "ops/dense_grad.hpp"
 #include "storage/all_storage.hpp"
 
 #include <algorithm>
 #include <cmath>
-#if WEED_ENABLE_PTHREAD
-#include <future>
-#endif
+#include <mutex>
 
 namespace Weed {
 static real1 silu(const real1 &x) { return x / (ONE_R1 + (real1)std::exp(-x)); }
@@ -149,12 +147,12 @@ void GatedDeltaNet::convert_weights(WeightFormat &f) {
 }
 
 TensorPtr GatedDeltaNet::forward(const TensorPtr x) {
-  if (x->requires_grad || conv->requires_grad) {
-    throw std::domain_error("GatedDeltaNet is only for inference!");
-  }
   if ((x->shape.size() != 3U) || (x->shape[2U] != d_model)) {
     throw std::invalid_argument(
         "GatedDeltaNet input must have shape [batch, tokens, d_model]!");
+  }
+  if (x->requires_grad || conv->requires_grad) {
+    return forward_train(x);
   }
 
   const tcapint B = x->shape[0U];
@@ -272,30 +270,9 @@ TensorPtr GatedDeltaNet::forward(const TensorPtr x) {
   };
 
   const tcapint jobs = B * num_value_heads;
-  const auto run = [&](const tcapint begin, const tcapint end) {
-    for (tcapint i = begin; i < end; ++i) {
-      run_head(i / num_value_heads, i % num_value_heads);
-    }
-  };
-#if WEED_ENABLE_PTHREAD
-  const tcapint MIN_WORK = 1U << 18U;
-  const tcapint threads =
-      std::min(std::min((tcapint)pfControl.GetNumCores(), jobs),
-               (tcapint)(jobs * T * memory_size) / MIN_WORK);
-  std::vector<std::future<void>> futures;
-  const tcapint stride =
-      (threads > 1U) ? ((jobs + threads - 1U) / threads) : jobs;
-  for (tcapint i = stride; i < jobs; i += stride) {
-    futures.push_back(
-        std::async(std::launch::async, run, i, std::min(i + stride, jobs)));
-  }
-  run(0U, stride);
-  for (std::future<void> &f : futures) {
-    f.get();
-  }
-#else
-  run(0U, jobs);
-#endif
+  dense_jobs(jobs, jobs * T * memory_size, [&](const tcapint &i) {
+    run_head(i / num_value_heads, i % num_value_heads);
+  });
 
   if (use_cache) {
     // Keep the last inputs of the convolution.
@@ -316,6 +293,344 @@ TensorPtr GatedDeltaNet::forward(const TensorPtr x) {
 
   return W_o->forward(
       std::make_shared<Tensor>(out, std::vector<tcapint>{B, T, out_features}));
+}
+
+// ---------------------------------------------------------------------------
+// Training
+// ---------------------------------------------------------------------------
+namespace {
+// The sizes and inputs of one forward pass, from the start of a sequence.
+// (Element (b, t, j) of each projection is at b + B * (t + T * j).)
+struct DeltaNetPass {
+  tcapint B, T, key_heads, value_heads, key_dim, value_dim, conv_size;
+  real1_f eps;
+  bool is_sigmoid;
+  std::vector<real1> qkv, gate, beta, alpha, conv, alpha_bias, alpha_log, norm;
+
+  tcapint at(const tcapint &b, const tcapint &t, const tcapint &j) const {
+    return b + B * (t + T * j);
+  }
+  // Feature j, of queries (0) or keys (1) or values (2), for value head h
+  tcapint feature(const int &part, const tcapint &h, const tcapint &j) const {
+    if (part == 2) {
+      return 2U * key_heads * key_dim + h * value_dim + j;
+    }
+    return ((part ? key_heads : 0U) + h / (value_heads / key_heads)) * key_dim +
+           j;
+  }
+};
+
+// All that the gradient needs of queries, keys, or values, for one head
+struct DeltaNetRows {
+  tcapint dim;
+  std::vector<real1> raw;    // the output of the convolution, [dim, T]
+  std::vector<real1> v;      // after SiLU, and after normalize()
+  std::vector<real1> scales; // of normalize()
+
+  DeltaNetRows(const DeltaNetPass &p, const int &part, const tcapint &b,
+               const tcapint &h)
+      : dim((part == 2) ? p.value_dim : p.key_dim), raw(p.T * dim, ZERO_R1),
+        v(p.T * dim) {
+    for (tcapint j = 0U; j < dim; ++j) {
+      const tcapint f = p.feature(part, h, j);
+      const real1 *w = p.conv.data() + f * p.conv_size;
+      for (tcapint t = 0U; t < p.T; ++t) {
+        real1 sum = ZERO_R1;
+        // (Weight (conv_size - 1 - i) is for the token i before this one.)
+        for (tcapint i = 0U; (i < p.conv_size) && (i <= t); ++i) {
+          sum += w[p.conv_size - 1U - i] * p.qkv[p.at(b, t - i, f)];
+        }
+        raw[j + t * dim] = sum;
+        v[j + t * dim] = silu(sum);
+      }
+    }
+    if (part == 2) {
+      return;
+    }
+    scales.resize(p.T);
+    for (tcapint t = 0U; t < p.T; ++t) {
+      real1 *r = v.data() + t * dim;
+      scales[t] =
+          (real1)(ONE_R1_F / std::sqrt((real1_f)dense_dot(r, r, dim) + 1e-6f));
+      for (tcapint j = 0U; j < dim; ++j) {
+        r[j] *= scales[t];
+      }
+    }
+  }
+
+  // From the gradient of "v" to that of the input of the convolution, and of
+  // its weights
+  void backward(const DeltaNetPass &p, const int &part, const tcapint &b,
+                const tcapint &h, std::vector<real1> &d, real1 *d_qkv,
+                real1 *d_conv) const {
+    for (tcapint t = 0U; t < p.T; ++t) {
+      real1 *dt = d.data() + t * dim;
+      if (part != 2) {
+        const real1 *vt = v.data() + t * dim;
+        const real1 along = dense_dot(dt, vt, dim);
+        for (tcapint j = 0U; j < dim; ++j) {
+          dt[j] = scales[t] * (dt[j] - along * vt[j]);
+        }
+      }
+      for (tcapint j = 0U; j < dim; ++j) {
+        dt[j] *= dense_silu_slope(raw[j + t * dim]);
+      }
+    }
+    for (tcapint j = 0U; j < dim; ++j) {
+      const tcapint f = p.feature(part, h, j);
+      const real1 *w = p.conv.data() + f * p.conv_size;
+      for (tcapint t = 0U; t < p.T; ++t) {
+        const real1 g = d[j + t * dim];
+        for (tcapint i = 0U; (i < p.conv_size) && (i <= t); ++i) {
+          const tcapint c = p.conv_size - 1U - i;
+          if (d_conv) {
+            d_conv[c + f * p.conv_size] += g * p.qkv[p.at(b, t - i, f)];
+          }
+          if (d_qkv) {
+            d_qkv[p.at(b, t - i, f)] += g * w[c];
+          }
+        }
+      }
+    }
+  }
+};
+
+// One value head of one sequence
+struct DeltaNetHead {
+  const DeltaNetPass &p;
+  tcapint b, h;
+  DeltaNetRows q, k, v;
+  std::vector<real1> softplus, decay, lr;
+  real1 q_scale;
+
+  DeltaNetHead(const DeltaNetPass &p_, const tcapint &b_, const tcapint &h_)
+      : p(p_), b(b_), h(h_), q(p_, 0, b_, h_), k(p_, 1, b_, h_),
+        v(p_, 2, b_, h_), softplus(p_.T), decay(p_.T), lr(p_.T),
+        q_scale((real1)(ONE_R1_F / std::sqrt((real1_f)p_.key_dim))) {
+    const real1_f rate = std::exp((real1_f)p.alpha_log[h]);
+    for (tcapint t = 0U; t < p.T; ++t) {
+      const real1_f a =
+          (real1_f)p.alpha[p.at(b, t, h)] + (real1_f)p.alpha_bias[h];
+      const real1_f sp =
+          std::max(a, ZERO_R1_F) + std::log1p(std::exp(-std::abs(a)));
+      softplus[t] = (real1)sp;
+      decay[t] = (real1)std::exp(-rate * sp);
+      lr[t] = dense_sigmoid(p.beta[p.at(b, t, h)]);
+    }
+  }
+
+  // One token: "u" is set to what is stored (without its key), and "y" to the
+  // answer to the query.
+  void step(const tcapint &t, real1 *S, real1 *u, real1 *y) const {
+    const real1 *kt = k.v.data() + t * p.key_dim;
+    const real1 *vt = v.v.data() + t * p.value_dim;
+    std::fill(u, u + p.value_dim, ZERO_R1);
+    recall(S, kt, decay[t], p.key_dim, p.value_dim, u);
+    for (tcapint j = 0U; j < p.value_dim; ++j) {
+      u[j] = lr[t] * (vt[j] - u[j]);
+    }
+    std::fill(y, y + p.value_dim, ZERO_R1);
+    store(S, kt, u, q.v.data() + t * p.key_dim, q_scale, p.key_dim, p.value_dim,
+          y);
+  }
+
+  real1 gate(const real1 &g) const {
+    return p.is_sigmoid ? dense_sigmoid(g) : silu(g);
+  }
+  real1 norm_scale(const real1 *y) const {
+    return (real1)(ONE_R1_F / std::sqrt((real1_f)dense_dot(y, y, p.value_dim) /
+                                            (real1_f)p.value_dim +
+                                        p.eps));
+  }
+
+  void forward(std::vector<real1> &out) const {
+    std::vector<real1> S(p.key_dim * p.value_dim, ZERO_R1);
+    std::vector<real1> u(p.value_dim), y(p.value_dim);
+    for (tcapint t = 0U; t < p.T; ++t) {
+      step(t, S.data(), u.data(), y.data());
+      const real1 s = norm_scale(y.data());
+      for (tcapint j = 0U; j < p.value_dim; ++j) {
+        const tcapint i = p.at(b, t, h * p.value_dim + j);
+        out[i] = s * p.norm[j] * y[j] * gate(p.gate[i]);
+      }
+    }
+  }
+
+  // "dx" is in the order of the inputs in forward_train(). (Other heads add to
+  // the same gradients, which is what the mutex is for.)
+  void backward(const std::vector<real1> &dy, const std::vector<real1 *> &dx,
+                std::mutex &mtx) const {
+    const tcapint kd = p.key_dim;
+    const tcapint vd = p.value_dim;
+    const tcapint T = p.T;
+    const size_t size = kd * vd;
+    // The gradient runs from the last token to the first, and it needs the
+    // memory at every token. So, first keep every "stride"-th one, and then
+    // repeat the tokens between two of these.
+    const tcapint stride =
+        std::max((tcapint)1U, (tcapint)std::ceil(std::sqrt((real1_f)T)));
+    std::vector<real1> kept(((T + stride - 1U) / stride) * size);
+    std::vector<real1> S(size, ZERO_R1), u(stride * vd), y(stride * vd);
+    for (tcapint t = 0U; t < T; ++t) {
+      if (!(t % stride)) {
+        std::copy(S.begin(), S.end(), kept.begin() + (t / stride) * size);
+      }
+      step(t, S.data(), u.data(), y.data());
+    }
+
+    std::vector<real1> dq(T * kd, ZERO_R1), dk(T * kd, ZERO_R1);
+    std::vector<real1> dv(T * vd, ZERO_R1), d_norm(vd, ZERO_R1);
+    std::vector<real1> d_gate(T * vd), d_beta(T), d_alpha(T);
+    real1_f d_bias = ZERO_R1_F, d_log = ZERO_R1_F;
+    const real1 rate = (real1)std::exp((real1_f)p.alpha_log[h]);
+
+    // The memory before each token of a part, and after the last one
+    std::vector<real1> all((stride + 1U) * size);
+    std::vector<real1> A(size, ZERO_R1); // the gradient of the memory
+    std::vector<real1> e(vd), a(vd);
+    for (tcapint end = T; end > 0U;) {
+      const tcapint begin = ((end - 1U) / stride) * stride;
+      std::copy(kept.begin() + (begin / stride) * size,
+                kept.begin() + (begin / stride + 1U) * size, all.begin());
+      for (tcapint t = begin; t < end; ++t) {
+        real1 *next = all.data() + (t - begin + 1U) * size;
+        std::copy(next - size, next, next);
+        step(t, next, u.data() + (t - begin) * vd, y.data() + (t - begin) * vd);
+      }
+      for (tcapint t = end; t-- > begin;) {
+        const real1 *before = all.data() + (t - begin) * size;
+        const real1 *after = before + size;
+        const real1 *ut = u.data() + (t - begin) * vd;
+        const real1 *yt = y.data() + (t - begin) * vd;
+        const real1 *qt = q.v.data() + t * kd;
+        const real1 *kt = k.v.data() + t * kd;
+        const real1 *vt = v.v.data() + t * vd;
+
+        // Output gate and norm
+        const real1 s = norm_scale(yt);
+        for (tcapint j = 0U; j < vd; ++j) {
+          const tcapint i = p.at(b, t, h * vd + j);
+          const real1 g = p.gate[i];
+          const real1 r = dy[i] * s * yt[j];
+          const real1 gv = gate(g);
+          d_gate[j + t * vd] =
+              r * p.norm[j] *
+              (p.is_sigmoid ? (gv * (ONE_R1 - gv)) : dense_silu_slope(g));
+          d_norm[j] += r * gv;
+          e[j] = dy[i] * p.norm[j] * gv;
+        }
+        const real1 along = dense_dot(e.data(), yt, vd) * s * s / (real1)vd;
+        for (tcapint j = 0U; j < vd; ++j) {
+          e[j] = s * (e[j] - along * yt[j]);
+        }
+
+        // y = q S
+        std::fill(a.begin(), a.end(), ZERO_R1);
+        for (tcapint i = 0U; i < kd; ++i) {
+          real1 *Ai = A.data() + i * vd;
+          dq[i + t * kd] = q_scale * dense_dot(after + i * vd, e.data(), vd);
+          dense_axpy(q_scale * qt[i], e.data(), Ai, vd);
+          dense_axpy(kt[i], Ai, a.data(), vd);
+        }
+
+        // S = d S + k u, where u = lr (v - k d S): "a" is the gradient of u.
+        const real1 d = decay[t];
+        real1_f d_lr = ZERO_R1_F, d_decay = ZERO_R1_F;
+        std::vector<real1> &recalled = e; // k d S
+        std::fill(recalled.begin(), recalled.end(), ZERO_R1);
+        for (tcapint i = 0U; i < kd; ++i) {
+          dense_axpy(d * kt[i], before + i * vd, recalled.data(), vd);
+        }
+        for (tcapint j = 0U; j < vd; ++j) {
+          d_lr += (real1_f)(a[j] * (vt[j] - recalled[j]));
+          a[j] *= lr[t];
+          dv[j + t * vd] = a[j];
+        }
+        for (tcapint i = 0U; i < kd; ++i) {
+          real1 *Ai = A.data() + i * vd;
+          const real1 *Si = before + i * vd;
+          dk[i + t * kd] =
+              dense_dot(Ai, ut, vd) - d * dense_dot(Si, a.data(), vd);
+          dense_axpy(-kt[i], a.data(), Ai, vd);
+          d_decay += (real1_f)dense_dot(Ai, Si, vd);
+          for (tcapint j = 0U; j < vd; ++j) {
+            Ai[j] *= d;
+          }
+        }
+        d_beta[t] = (real1)d_lr * lr[t] * (ONE_R1 - lr[t]);
+        const real1_f c = -d_decay * (real1_f)(d * rate);
+        d_log += c * (real1_f)softplus[t];
+        d_alpha[t] =
+            (real1)c * dense_sigmoid(p.alpha[p.at(b, t, h)] + p.alpha_bias[h]);
+        d_bias += (real1_f)d_alpha[t];
+      }
+      end = begin;
+    }
+
+    const std::lock_guard<std::mutex> lock(mtx);
+    q.backward(p, 0, b, h, dq, dx[0U], dx[4U]);
+    k.backward(p, 1, b, h, dk, dx[0U], dx[4U]);
+    v.backward(p, 2, b, h, dv, dx[0U], dx[4U]);
+    for (tcapint t = 0U; t < T; ++t) {
+      for (tcapint j = 0U; dx[1U] && (j < vd); ++j) {
+        dx[1U][p.at(b, t, h * vd + j)] += d_gate[j + t * vd];
+      }
+      if (dx[2U]) {
+        dx[2U][p.at(b, t, h)] += d_beta[t];
+      }
+      if (dx[3U]) {
+        dx[3U][p.at(b, t, h)] += d_alpha[t];
+      }
+    }
+    if (dx[5U]) {
+      dx[5U][h] += (real1)d_bias;
+    }
+    if (dx[6U]) {
+      dx[6U][h] += (real1)d_log;
+    }
+    for (tcapint j = 0U; dx[7U] && (j < vd); ++j) {
+      dx[7U][j] += d_norm[j];
+    }
+  }
+};
+} // namespace
+
+TensorPtr GatedDeltaNet::forward_train(const TensorPtr &x) {
+  const tcapint B = x->shape[0U];
+  const tcapint T = x->shape[1U];
+  const tcapint out_features = num_value_heads * value_dim;
+  const std::vector<TensorPtr> inputs{W_qkv->forward(x),
+                                      W_gate->forward(x),
+                                      W_beta->forward(x),
+                                      W_alpha->forward(x),
+                                      conv,
+                                      alpha_bias,
+                                      alpha_log,
+                                      norm};
+  const std::shared_ptr<const DeltaNetPass> p =
+      std::make_shared<DeltaNetPass>(DeltaNetPass{
+          B, T, num_key_heads, num_value_heads, key_dim, value_dim, conv_size,
+          eps, is_sigmoid_gate(), to_heap(inputs[0U]), to_heap(inputs[1U]),
+          to_heap(inputs[2U]), to_heap(inputs[3U]), to_heap(inputs[4U]),
+          to_heap(inputs[5U]), to_heap(inputs[6U]), to_heap(inputs[7U])});
+
+  const tcapint jobs = B * num_value_heads;
+  const tcapint work = jobs * T * key_dim * value_dim;
+  std::vector<real1> out(B * T * out_features);
+  dense_jobs(jobs, work, [&](const tcapint &i) {
+    DeltaNetHead(*p, i / p->value_heads, i % p->value_heads).forward(out);
+  });
+
+  return W_o->forward(
+      dense_result(out, std::vector<tcapint>{B, T, out_features}, inputs,
+                   [p, jobs, work](const std::vector<real1> &dy,
+                                   const std::vector<real1 *> &dx) {
+                     std::mutex mtx;
+                     dense_jobs(jobs, 4U * work, [&](const tcapint &i) {
+                       DeltaNetHead(*p, i / p->value_heads, i % p->value_heads)
+                           .backward(dy, dx, mtx);
+                     });
+                   }));
 }
 
 void GatedDeltaNet::save(std::ostream &os) const {

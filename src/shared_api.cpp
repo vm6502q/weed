@@ -91,6 +91,7 @@ static double train_step_impl(ModuleResult &r, uintw n, const uintw *shape,
                               const intw *input_ids, uintw n_target,
                               const intw *target_ids, Fn step) {
   double loss_value = std::numeric_limits<double>::quiet_NaN();
+  TensorPtr logits, loss;
 
   try {
     // 1. Switch to training mode
@@ -115,7 +116,7 @@ static double train_step_impl(ModuleResult &r, uintw n, const uintw *shape,
         tgt, std::vector<tcapint>{(tcapint)n_target});
 
     // 3. Forward pass
-    TensorPtr logits = r.m->forward(x);
+    logits = r.m->forward(x);
     // logits shape: [1, seq_len, vocab_size]
     const symint vocab_size = (symint)logits->shape.back();
     for (const symint &t : tgt) {
@@ -126,7 +127,7 @@ static double train_step_impl(ModuleResult &r, uintw n, const uintw *shape,
 
     // 4. Cross-entropy loss over target_ids
     // For each position t, loss += -log(softmax(logits[0,t,:])[target_ids[t]])
-    TensorPtr loss = cross_entropy_loss(logits, targets);
+    loss = cross_entropy_loss(logits, targets);
     const StoragePtr ls = loss->storage->cpu();
     const double l =
         (double)(*static_cast<RealStorage *>(ls.get()))[loss->offset];
@@ -136,7 +137,7 @@ static double train_step_impl(ModuleResult &r, uintw n, const uintw *shape,
     }
 
     // 5. Backward pass
-    Tensor::backward(loss);
+    Tensor::backward(loss, true);
 
     // 6. Optimizer update
     step(r.m->parameters());
@@ -145,6 +146,7 @@ static double train_step_impl(ModuleResult &r, uintw n, const uintw *shape,
   } catch (const std::exception &ex) {
     std::cout << ex.what() << std::endl;
     r.error = 1;
+    Tensor::release_graph(loss ? loss : logits);
   }
 
   // 7. Back to eval mode. (This also drops the gradients.)

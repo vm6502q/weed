@@ -381,14 +381,8 @@ void Tensor::reduce_grad_broadcast() {
   }
 }
 
-void Tensor::backward(TensorPtr loss) {
-  if (!loss || !loss->requires_grad) {
-    return;
-  }
-
-  // Seed gradient
-  loss->grad->storage->FillOnes();
-
+// All operations that lead to a tensor, each after everything that it needs
+static std::vector<NodePtr> sort_graph(const TensorPtr &t) {
   std::vector<NodePtr> topo;
   std::unordered_set<Node *> seen;
 
@@ -406,10 +400,44 @@ void Tensor::backward(TensorPtr loss) {
     topo.push_back(n);
   };
 
-  dfs(loss->grad_node);
+  dfs(t->grad_node);
 
+  return topo;
+}
+
+static void release_node(NodePtr &n) {
+  n->backward = []() {
+    throw std::domain_error("This autograd graph was already released!");
+  };
+  n->parents.clear();
+  n = nullptr;
+}
+
+void Tensor::backward(TensorPtr loss, const bool &is_last) {
+  if (!loss || !loss->requires_grad) {
+    return;
+  }
+
+  // Seed gradient
+  loss->grad->storage->FillOnes();
+
+  std::vector<NodePtr> topo = sort_graph(loss);
   for (auto it = topo.rbegin(); it != topo.rend(); ++it) {
     (*it)->backward();
+    if (is_last) {
+      release_node(*it);
+    }
+  }
+}
+
+void Tensor::release_graph(const TensorPtr t) {
+  if (!t) {
+    return;
+  }
+
+  std::vector<NodePtr> topo = sort_graph(t);
+  for (auto it = topo.rbegin(); it != topo.rend(); ++it) {
+    release_node(*it);
   }
 }
 
@@ -1002,6 +1030,15 @@ void Tensor::make_relu_node(TensorPtr a, TensorPtr out) {
       });
 }
 
+// A later operator with a larger tensor might have left this one with a
+// broadcast shape. (Its gradient is reduced to the original shape again.)
+static TensorPtr without_broadcast(const TensorPtr &t) {
+  TensorPtr out = make_view(t);
+  out->reset_broadcast();
+
+  return out;
+}
+
 TensorPtr Tensor::sigmoid(TensorPtr a) {
   const bool rg = a->requires_grad;
   TensorPtr out =
@@ -1023,7 +1060,7 @@ void Tensor::make_sigmoid_node(TensorPtr a, TensorPtr out) {
     const DeviceTag dtag = get_dtag_by_presidence({out, a->grad, out->grad});
     TensorPtr a_grad = a->grad->cast(dtag);
     TensorPtr out_grad = out->grad->cast(dtag);
-    TensorPtr _out = out->cast(dtag);
+    TensorPtr _out = without_broadcast(out)->cast(dtag);
     a_grad->upcast(out_grad->storage->dtype);
     Weed::sigmoid_grad(*(a_grad.get()), *(_out.get()), *(out_grad.get()));
     a->grad = a_grad;
@@ -1051,7 +1088,7 @@ void Tensor::make_tanh_node(TensorPtr a, TensorPtr out) {
     const DeviceTag dtag = get_dtag_by_presidence({out, a->grad, out->grad});
     TensorPtr a_grad = a->grad->cast(dtag);
     TensorPtr out_grad = out->grad->cast(dtag);
-    TensorPtr _out = out->cast(dtag);
+    TensorPtr _out = without_broadcast(out)->cast(dtag);
     a_grad->upcast(out_grad->storage->dtype);
     Weed::tanh_grad(*(a_grad.get()), *(_out.get()), *(out_grad.get()));
     a->grad = a_grad;

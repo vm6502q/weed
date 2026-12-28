@@ -12,6 +12,7 @@
 #include "modules/ngram_layer.hpp"
 #include "common/serializer.hpp"
 #include "ops/dense.hpp"
+#include "ops/dense_grad.hpp"
 #include "storage/all_storage.hpp"
 
 #include <algorithm>
@@ -233,13 +234,16 @@ std::vector<tcapint> NgramLayer::hash(const std::vector<symint> &ids,
   return out;
 }
 
-void NgramLayer::add_to(std::vector<real1> &x, const tcapint &B,
-                        const tcapint &T) {
+// The signed square root of an inner product of d_model features (scaled as for
+// attention)
+static real1 signed_root(const real1 &dot, const tcapint &d_model) {
+  const real1_f v = (real1_f)dot / std::sqrt((real1_f)d_model);
+  const real1_f root = std::sqrt(std::max(std::abs(v), (real1_f)1e-6f));
+  return (real1)((v > ZERO_R1_F) ? root : ((v < ZERO_R1_F) ? -root : v));
+}
+
+std::vector<real1> NgramLayer::look_up(const tcapint &B, const tcapint &T) {
   const tcapint rows = B * T;
-  const tcapint width = streams * d_model;
-  if (norm_key->requires_grad) {
-    throw std::domain_error("NgramLayer is only for inference!");
-  }
   if (!token_ids || (token_ids->get_broadcast_size() != rows)) {
     throw std::invalid_argument(
         "NgramLayer needs the ids of its tokens, from set_token_ids()!");
@@ -264,6 +268,16 @@ void NgramLayer::add_to(std::vector<real1> &x, const tcapint &B,
       }
     }
   }
+
+  return e;
+}
+
+void NgramLayer::add_to(std::vector<real1> &x, const tcapint &B,
+                        const tcapint &T) {
+  const tcapint rows = B * T;
+  const tcapint width = streams * d_model;
+  const std::vector<real1> e = look_up(B, T);
+  const tcapint features = heads() * table->dim;
   const std::vector<TensorPtr> h = Linear::forward_many(
       std::make_shared<Tensor>(e, std::vector<tcapint>{B, T, features}, false,
                                DeviceTag::CPU),
@@ -290,9 +304,7 @@ void NgramLayer::add_to(std::vector<real1> &x, const tcapint &B,
       }
     }
     for (real1 &g : gate) {
-      const real1_f v = (real1_f)g / std::sqrt((real1_f)d_model);
-      const real1_f root = std::sqrt(std::max(std::abs(v), (real1_f)1e-6f));
-      g = (real1)((v > ZERO_R1_F) ? root : ((v < ZERO_R1_F) ? -root : v));
+      g = signed_root(g, d_model);
     }
     dense_sigmoid(gate.data(), rows);
     real1 *y = gated.data() + o * rows;
@@ -339,10 +351,128 @@ TensorPtr NgramLayer::forward(const TensorPtr x) {
     throw std::invalid_argument("NgramLayer input must have shape [batch, "
                                 "tokens, streams * d_model]!");
   }
+  if (x->requires_grad || norm_key->requires_grad) {
+    return forward_train(x);
+  }
   std::vector<real1> v = to_heap(x);
   add_to(v, x->shape[0U], x->shape[1U]);
 
   return std::make_shared<Tensor>(v, x->shape, false, DeviceTag::CPU);
+}
+
+TensorPtr NgramLayer::forward_train(const TensorPtr &x) {
+  const tcapint B = x->shape[0U];
+  const tcapint T = x->shape[1U];
+  const tcapint d = d_model;
+  const size_t size = B * T * d; // of one stream
+  const size_t rows = B * T;
+  reset_cache();
+  const TensorPtr e = std::make_shared<Tensor>(
+      look_up(B, T), std::vector<tcapint>{B, T, heads() * table->dim});
+  reset_cache();
+
+  const TensorPtr key =
+      dense_rms_norm_result(W_key->forward(e), norm_key, streams, eps);
+  const TensorPtr query = dense_rms_norm_result(x, norm_query, streams, eps);
+  const TensorPtr value = W_value->forward(e);
+
+  // A gate for each row and stream, times the value
+  const std::vector<real1> kv = to_heap(key);
+  const std::vector<real1> qv = to_heap(query);
+  const std::vector<real1> vv = to_heap(value);
+  std::vector<real1> root(rows * streams, ZERO_R1);
+  for (size_t i = 0U; i < kv.size(); ++i) {
+    root[i % rows + (i / size) * rows] += kv[i] * qv[i];
+  }
+  std::vector<real1> gate(root.size());
+  for (size_t i = 0U; i < root.size(); ++i) {
+    root[i] = signed_root(root[i], d);
+    gate[i] = dense_sigmoid(root[i]);
+  }
+  std::vector<real1> gv(kv.size());
+  for (size_t i = 0U; i < gv.size(); ++i) {
+    gv[i] = gate[i % rows + (i / size) * rows] * vv[i % size];
+  }
+  const TensorPtr gated = dense_result(
+      gv, x->shape, {key, query, value},
+      [=](const std::vector<real1> &dy, const std::vector<real1 *> &dx) {
+        std::vector<real1> dg(gate.size(), ZERO_R1);
+        for (size_t i = 0U; i < dy.size(); ++i) {
+          const size_t r = i % rows + (i / size) * rows;
+          dg[r] += dy[i] * vv[i % size];
+          if (dx[2U]) {
+            dx[2U][i % size] += dy[i] * gate[r];
+          }
+        }
+        for (size_t r = 0U; r < dg.size(); ++r) {
+          // (Below this, the root is that of a constant.)
+          const bool is_flat = !(std::abs(root[r]) > (real1)1e-3f);
+          dg[r] *= is_flat ? ZERO_R1
+                           : (gate[r] * (ONE_R1 - gate[r]) /
+                              ((real1)2 * std::abs(root[r]) *
+                               (real1)std::sqrt((real1_f)d)));
+        }
+        for (size_t i = 0U; i < dy.size(); ++i) {
+          const real1 g = dg[i % rows + (i / size) * rows];
+          if (dx[0U]) {
+            dx[0U][i] += g * qv[i];
+          }
+          if (dx[1U]) {
+            dx[1U][i] += g * kv[i];
+          }
+        }
+      });
+
+  // The convolution, and the sum of everything
+  const TensorPtr normed =
+      dense_rms_norm_result(gated, norm_conv, streams, eps);
+  const std::vector<real1> nv = to_heap(normed);
+  const std::vector<real1> w = to_heap(conv);
+  const tcapint width = streams * d_model;
+  const tcapint n = conv_size;
+  const size_t gap = ngram_size * B;
+  std::vector<real1> sum(nv.size(), ZERO_R1);
+  // For each feature j and weight i, the first row with an input is "first".
+  const auto for_each =
+      [=](const std::function<void(size_t, size_t, size_t, size_t)> &fn) {
+        for (tcapint j = 0U; j < width; ++j) {
+          for (tcapint i = 0U; i < n; ++i) {
+            const size_t back = (n - 1U - i) * gap;
+            if (back < rows) {
+              fn(i + j * n, j * rows, back, rows - back);
+            }
+          }
+        }
+      };
+  for_each([&](size_t c, size_t o, size_t back, size_t count) {
+    dense_axpy(w[c], nv.data() + o, sum.data() + o + back, count);
+  });
+  std::vector<real1> out = to_heap(x);
+  for (size_t i = 0U; i < out.size(); ++i) {
+    out[i] += gv[i] + sum[i] * dense_sigmoid(sum[i]);
+  }
+
+  return dense_result(
+      out, x->shape, {x, gated, normed, conv},
+      [=](const std::vector<real1> &dy, const std::vector<real1 *> &dx) {
+        std::vector<real1> ds(dy.size());
+        for (size_t i = 0U; i < dy.size(); ++i) {
+          ds[i] = dy[i] * dense_silu_slope(sum[i]);
+          for (const size_t k : {0U, 1U}) {
+            if (dx[k]) {
+              dx[k][i] += dy[i];
+            }
+          }
+        }
+        for_each([&](size_t c, size_t o, size_t back, size_t count) {
+          if (dx[2U]) {
+            dense_axpy(w[c], ds.data() + o + back, dx[2U] + o, count);
+          }
+          if (dx[3U]) {
+            dx[3U][c] += dense_dot(ds.data() + o + back, nv.data() + o, count);
+          }
+        });
+      });
 }
 
 void NgramLayer::save(std::ostream &os) const {

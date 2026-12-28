@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <sstream>
 
 #include "catch.hpp"
@@ -2943,6 +2944,279 @@ TEST_CASE("test_hyper_decoder_layer") {
   last.eval();
   REQUIRE(last.forward(yt)->shape == std::vector<tcapint>{B, T, d});
   REQUIRE_THROWS(last.forward(x));
+}
+
+// The same (uniform) random values on every platform
+static std::vector<real1> random_values(const size_t &n, const unsigned &seed,
+                                        const real1_f &scale = 1.0f) {
+  std::mt19937 gen(seed);
+  std::vector<real1> v(n);
+  for (real1 &e : v) {
+    e = R(scale * ((real1_f)(gen() >> 8U) / (1U << 23U) - 1.0f));
+  }
+
+  return v;
+}
+
+// Compare the gradients of a (random) weighted sum of the outputs with finite
+// differences, in one direction of each parameter and of the input. The
+// parameters are replaced with random ones around their values. ("seed" must be
+// one for which no expert is on the verge of being picked.)
+// Returns how many parameters have no gradient.
+static size_t check_gradients(Module &m, const std::vector<real1> &xv,
+                              const std::vector<tcapint> &shape,
+                              const std::vector<symint> &ids,
+                              const unsigned &seed = 1U) {
+  const double step = 6e-4, tol = 2e-2;
+
+  std::vector<real1> weights;
+  const auto forward = [&](const std::vector<real1> &v, const bool &rg) {
+    if (!ids.empty()) {
+      m.set_token_ids(std::make_shared<SymbolTensor>(
+          ids, std::vector<tcapint>{shape[0U], shape[1U]}, TEST_DTAG));
+    }
+    return m.forward(std::make_shared<Tensor>(v, shape, rg, TEST_DTAG));
+  };
+  const auto loss_at = [&](const std::vector<real1> &v) {
+    m.eval();
+    m.reset_cache();
+    const std::vector<real1_f> y = to_vector(forward(v, false));
+    m.reset_cache();
+    double sum = 0.0;
+    for (size_t i = 0U; i < y.size(); ++i) {
+      sum += (double)y[i] * (double)weights[i];
+    }
+    return sum;
+  };
+  // Along the gradient, plus as far in a random direction
+  const auto get_direction = [&](const std::vector<real1_f> &g) {
+    std::vector<real1> v = random_values(g.size(), seed + 1U);
+    double a = 1e-30, b = 0.0;
+    for (size_t i = 0U; i < g.size(); ++i) {
+      a += (double)g[i] * (double)g[i];
+      b += (double)v[i] * (double)v[i];
+    }
+    for (size_t i = 0U; i < g.size(); ++i) {
+      v[i] = R((double)g[i] / std::sqrt(a) + (double)v[i] / std::sqrt(b));
+    }
+    return v;
+  };
+  const auto check = [&](const std::vector<real1_f> &g,
+                         const std::vector<real1> &direction,
+                         const double &expected) {
+    double found = 0.0, size = 0.0;
+    for (size_t i = 0U; i < g.size(); ++i) {
+      found += (double)g[i] * (double)direction[i];
+      size += (double)g[i] * (double)g[i];
+    }
+    INFO("finite difference " << expected << ", gradient " << found);
+    REQUIRE(std::abs(expected - found) <= (tol * std::sqrt(size) + 1e-3));
+  };
+
+  unsigned s = seed + 2U;
+  for (const ParameterPtr &p : m.parameters()) {
+    const std::vector<real1_f> old = to_vector(Tensor::detach(p));
+    const bool is_matrix = p->shape.size() > 1U;
+    std::vector<real1> v =
+        random_values(old.size(), s++, is_matrix ? 0.6f : 0.2f);
+    for (size_t i = 0U; !is_matrix && (i < v.size()); ++i) {
+      v[i] += R(old[i]);
+    }
+    p->storage = std::make_shared<Tensor>(v, std::vector<tcapint>{v.size()},
+                                          false, TEST_DTAG)
+                     ->storage;
+  }
+
+  m.train();
+  if (!ids.empty()) {
+    m.set_token_ids(std::make_shared<SymbolTensor>(
+        ids, std::vector<tcapint>{shape[0U], shape[1U]}, TEST_DTAG));
+  }
+  const TensorPtr x = std::make_shared<Tensor>(xv, shape, true, TEST_DTAG);
+  TensorPtr y = m.forward(x);
+  weights = random_values(y->get_broadcast_size(), seed);
+  const TensorPtr w =
+      std::make_shared<Tensor>(weights, y->shape, false, TEST_DTAG);
+  TensorPtr loss = Tensor::sum(y * w);
+  Tensor::backward(loss, true);
+  // Nothing but this function still refers to the graph.
+  REQUIRE_THROWS(Tensor::backward(loss));
+  const std::weak_ptr<Tensor> old = y;
+  loss = nullptr;
+  y = nullptr;
+  REQUIRE(old.expired());
+
+  const std::vector<ParameterPtr> params = m.parameters();
+  std::vector<std::vector<real1_f>> grads;
+  size_t idle = 0U;
+  for (const ParameterPtr &p : params) {
+    grads.push_back(p->grad ? to_vector(p->grad) : std::vector<real1_f>());
+    idle += !p->grad;
+  }
+  const std::vector<real1_f> dx = to_vector(x->grad);
+
+  // The input, and then each parameter
+  std::vector<real1> direction = get_direction(dx);
+  double expected = 0.0;
+  for (const double sign : {1.0, -1.0}) {
+    std::vector<real1> v = xv;
+    for (size_t i = 0U; i < v.size(); ++i) {
+      v[i] += R(sign * step) * direction[i];
+    }
+    expected += sign * loss_at(v) / (2.0 * step);
+  }
+  check(dx, direction, expected);
+  for (size_t k = 0U; k < params.size(); ++k) {
+    const ParameterPtr &p = params[k];
+    if (grads[k].empty()) {
+      continue;
+    }
+    p->reset_broadcast();
+    const StoragePtr original = p->storage;
+    const std::vector<real1_f> pv = to_vector(Tensor::detach(p));
+    REQUIRE(grads[k].size() == pv.size());
+    direction = get_direction(grads[k]);
+    expected = 0.0;
+    for (const double sign : {1.0, -1.0}) {
+      std::vector<real1> v(pv.size());
+      for (size_t i = 0U; i < v.size(); ++i) {
+        v[i] = R(pv[i]) + R(sign * step) * direction[i];
+      }
+      p->storage = std::make_shared<Tensor>(v, std::vector<tcapint>{v.size()},
+                                            false, TEST_DTAG)
+                       ->storage;
+      expected += sign * loss_at(xv) / (2.0 * step);
+    }
+    p->storage = original;
+    INFO("parameter " << k << " of " << params.size());
+    check(grads[k], direction, expected);
+  }
+
+  return idle;
+}
+
+TEST_CASE("test_gated_delta_net_gradients") {
+  // (With several counts of tokens, since these are handled in parts)
+  for (const tcapint T : {1U, 2U, 7U, 9U}) {
+    const tcapint B = 2U, d = 6U, vh = 4U;
+    GatedDeltaNet m(d, 2U, vh, 3U, 5U);
+    m.set_sigmoid_gate(T == 9U);
+    const std::vector<real1> xv = random_values(B * T * d, 99U, 2.0f);
+    const std::vector<tcapint> shape{B, T, d};
+    REQUIRE(check_gradients(m, xv, shape, {}) == 0U);
+
+    // Training gives the same outputs, and leaves no state.
+    const TensorPtr x = std::make_shared<Tensor>(xv, shape, false, TEST_DTAG);
+    m.train();
+    TensorPtr y = m.forward(x);
+    const std::vector<real1_f> a = to_vector(y);
+    Tensor::release_graph(y);
+    m.eval();
+    REQUIRE(!m.get_kv_cache_len());
+    const std::vector<real1_f> b = to_vector(m.forward(x));
+    for (size_t i = 0U; i < a.size(); ++i) {
+      REQUIRE(std::abs(a[i] - b[i]) < 1e-4);
+    }
+  }
+}
+
+TEST_CASE("test_mixture_of_experts_gradients") {
+  const tcapint B = 2U, T = 3U, d = 6U;
+  for (const bool is_normalized : {true, false}) {
+    MixtureOfExperts m(d, 8U, 9U, 2U, is_normalized);
+    if (!is_normalized) {
+      m.set_shared_expert(std::make_shared<SwiGLU>(d, 7U),
+                          std::make_shared<Linear>(d, 1U, false));
+    }
+    const size_t idle =
+        check_gradients(m, random_values(B * T * d, 99U, 2.0f), {B, T, d}, {});
+    // An expert without tokens has no gradients, and training skips it.
+    REQUIRE(!(idle % 3U));
+    REQUIRE(idle < 27U);
+    m.train();
+    Adam opt(R(0.01));
+    opt.register_parameters(m.parameters());
+    const TensorPtr x = std::make_shared<Tensor>(
+        random_values(d, 99U, 2.0f), std::vector<tcapint>{1U, 1U, d}, false,
+        TEST_DTAG);
+    Tensor::backward(Tensor::sum(m.forward(x)), true);
+    adam_step(opt, m.parameters());
+    sgd_step(m.parameters(), R(0.01));
+    zero_grad(m.parameters());
+  }
+}
+
+TEST_CASE("test_hyper_decoder_layer_gradients") {
+  const tcapint B = 2U, T = 7U, d = 12U, streams = 3U, rank = 5U;
+  HyperDecoderLayer m(std::make_shared<HyperConnection>(d, streams, rank),
+                      std::make_shared<SwiGLU>(d, 9U),
+                      std::make_shared<HyperConnection>(d, streams, rank),
+                      std::make_shared<SwiGLU>(d, 20U),
+                      make_ngram_layer(d, streams));
+  std::vector<symint> ids(B * T);
+  for (size_t i = 0U; i < ids.size(); ++i) {
+    ids[i] = (symint)((i * 5U) % 9U);
+  }
+  REQUIRE(check_gradients(m, random_values(B * T * d, 99U, 2.0f), {B, T, d},
+                          ids) == 0U);
+  REQUIRE(check_gradients(m, random_values(B * T * d * streams, 99U, 2.0f),
+                          {B, T, streams * d}, ids) == 0U);
+
+  // The end of a model
+  HyperConnection last(d, streams, rank, false);
+  REQUIRE(check_gradients(last, random_values(B * T * d * streams, 99U, 2.0f),
+                          {B, T, streams * d}, {}) == 0U);
+}
+
+TEST_CASE("test_indexed_attention_gradients") {
+  const tcapint B = 2U, T = 12U, d = 32U, heads = 4U, hd = 16U;
+  MultiHeadAttention m(d, heads, 2U, hd, TEST_DTAG,
+                       std::make_shared<RoPE>(hd, 64U, 10000.0f, 8U), 0.0f, -1,
+                       true, 0);
+  m.set_qk_norm(std::make_shared<RMSNorm>(hd), std::make_shared<RMSNorm>(hd));
+  m.set_output_gate(std::make_shared<Linear>(d, heads * hd, false));
+  m.set_indexer(std::make_shared<TokenIndexer>(d, 8U, 12U, 4U, 2U));
+  const std::vector<real1> xv = random_values(B * T * d, 99U, 2.0f);
+  const TensorPtr x = std::make_shared<Tensor>(
+      xv, std::vector<tcapint>{B, T, d}, false, TEST_DTAG);
+  m.train();
+  TensorPtr y = m.forward(x);
+  const std::vector<real1_f> a = to_vector(y);
+  const std::weak_ptr<Tensor> old = y;
+  Tensor::backward(Tensor::sum(y), true);
+  y = nullptr;
+  REQUIRE(old.expired());
+  REQUIRE(m.W_q->weight->grad);
+  // (The choice of tokens has no gradient.)
+  for (const ParameterPtr &p : m.indexer->parameters()) {
+    REQUIRE(!p->grad);
+  }
+  m.eval();
+  const std::vector<real1_f> b = to_vector(m.forward(x));
+  for (size_t i = 0U; i < a.size(); ++i) {
+    REQUIRE(std::abs(a[i] - b[i]) < 1e-4);
+  }
+}
+
+TEST_CASE("test_sigmoid_broadcast_gradient") {
+  // A gate that is broadcast by the operator after it
+  for (const bool is_tanh : {false, true}) {
+    const TensorPtr a =
+        std::make_shared<Tensor>(std::vector<real1>{R(0.5), R(-1.0)},
+                                 std::vector<tcapint>{2U, 1U}, true, TEST_DTAG);
+    const TensorPtr b = std::make_shared<Tensor>(
+        std::vector<real1>{R(1), R(2), R(3), R(4), R(5), R(6)},
+        std::vector<tcapint>{2U, 3U}, false, TEST_DTAG);
+    Tensor::backward(
+        Tensor::sum((is_tanh ? Tensor::tanh(a) : Tensor::sigmoid(a)) * b));
+    const std::vector<real1_f> g = to_vector(a->grad);
+    const std::vector<double> x{0.5, -1.0}, sums{9.0, 12.0};
+    for (size_t i = 0U; i < 2U; ++i) {
+      const double s = 1.0 / (1.0 + std::exp(-x[i])), t = std::tanh(x[i]);
+      REQUIRE(std::abs(g[i] - sums[i] * (is_tanh ? (1.0 - t * t)
+                                                 : (s * (1.0 - s)))) < 1e-4);
+    }
+  }
 }
 
 TEST_CASE("test_dense_sigmoid") {

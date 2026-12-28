@@ -392,8 +392,17 @@ struct Tensor : public BaseTensor {
   /**
    * Use autograd to calculate gradients that are in the same graph as this
    * Tensor
+   *
+   * Every operation of the graph refers to its own output, so a graph keeps
+   * itself in memory. With "is_last", each operation is released when it is
+   * done. (So, that is right for training, unless the same graph is needed for
+   * another call of backward().)
    */
-  static void backward(const TensorPtr loss);
+  static void backward(const TensorPtr loss, const bool &is_last = false);
+  /**
+   * Release the graph of a tensor without calculating gradients
+   */
+  static void release_graph(const TensorPtr t);
 
   /**
    * Softmax activation function

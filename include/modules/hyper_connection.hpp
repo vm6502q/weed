@@ -16,7 +16,7 @@
 namespace Weed {
 /**
  * Learned residual connection between several parallel streams (like for
- * Qwen4), for inference
+ * Qwen4)
  *
  * In place of one hidden state, a model has "streams" of them, one after the
  * other in the last index. The input of each layer is a mixture of all streams,
@@ -64,6 +64,19 @@ struct HyperConnection : public Module {
    */
   void add_to(std::vector<real1> &x, const std::vector<real1> &y,
               const std::vector<real1> &inject, const tcapint &rows) const;
+
+  /**
+   * mix(), with gradients: from [batch, tokens, streams * d_model] to [batch,
+   * tokens, d_model]
+   *
+   * If "inject" isn't null, it is set to the input for add_result().
+   */
+  TensorPtr mix_result(const TensorPtr &x, TensorPtr *inject) const;
+  /**
+   * add_to(), with gradients
+   */
+  TensorPtr add_result(const TensorPtr &x, const TensorPtr &y,
+                       const TensorPtr &inject) const;
 
   /**
    * [batch, tokens, streams * d_model] to [batch, tokens, d_model]

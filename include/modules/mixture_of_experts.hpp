@@ -15,10 +15,13 @@
 
 namespace Weed {
 /**
- * Sparse mixture of experts, like in Qwen3-30B-A3B, for inference
+ * Sparse mixture of experts, like in Qwen3-30B-A3B
  *
  * A router picks "top_k" of the experts for every token. Only those run, so
  * most of the weights are idle at any time.
+ *
+ * In training, an expert that gets no token has no gradient. (The router learns
+ * from the weights of the experts that it picked.)
  */
 struct MixtureOfExperts : public Module {
   tcapint hidden_size;
@@ -91,6 +94,11 @@ struct MixtureOfExperts : public Module {
   TensorPtr forward(const TensorPtr x) override;
 
   void save(std::ostream &os) const override;
+
+private:
+  // For each expert, the rows of the input that it gets, and their weights
+  typedef std::vector<std::vector<std::pair<tcapint, real1>>> Jobs;
+  TensorPtr forward_train(const TensorPtr &x, const Jobs &jobs);
 };
 typedef std::shared_ptr<MixtureOfExperts> MixtureOfExpertsPtr;
 } // namespace Weed

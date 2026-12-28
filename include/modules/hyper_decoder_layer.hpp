@@ -16,7 +16,7 @@
 
 namespace Weed {
 /**
- * Decoder layer with hyper-connections (like for Qwen4), for inference
+ * Decoder layer with hyper-connections (like for Qwen4)
  *
  * This is QwenDecoderLayer with several residual streams. The first layer
  * starts them all with the same input: it takes [batch, tokens, d_model], as
@@ -109,6 +109,9 @@ struct HyperDecoderLayer : public Module {
    * Load all that follows the module type
    */
   static ModulePtr load_layer(std::istream &is);
+
+private:
+  TensorPtr forward_train(const TensorPtr &x);
 };
 typedef std::shared_ptr<HyperDecoderLayer> HyperDecoderLayerPtr;
 } // namespace Weed

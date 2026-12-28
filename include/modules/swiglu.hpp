@@ -13,6 +13,7 @@
 
 #include "modules/linear.hpp"
 #include "ops/dense.hpp"
+#include "ops/dense_grad.hpp"
 
 namespace Weed {
 /**
@@ -94,6 +95,31 @@ struct SwiGLU : public Module {
 
       return down_proj->forward(
           std::make_shared<Tensor>(a, up->shape, false, DeviceTag::CPU));
+    }
+
+    if ((gate->storage->dtype == DType::REAL) &&
+        (up->storage->dtype == DType::REAL)) {
+      const std::vector<real1> gv = to_heap(gate);
+      const std::vector<real1> uv = to_heap(up);
+      std::vector<real1> a(gv.size());
+      for (size_t i = 0U; i < a.size(); ++i) {
+        a[i] = gv[i] * uv[i];
+      }
+      dense_gate(a.data(), gv.data(), a.size());
+
+      return down_proj->forward(dense_result(
+          a, up->shape, {gate, up},
+          [gv, uv](const std::vector<real1> &dy,
+                   const std::vector<real1 *> &dx) {
+            for (size_t i = 0U; i < dy.size(); ++i) {
+              if (dx[0U]) {
+                dx[0U][i] += dy[i] * uv[i] * dense_silu_slope(gv[i]);
+              }
+              if (dx[1U]) {
+                dx[1U][i] += dy[i] * gv[i] * dense_sigmoid(gv[i]);
+              }
+            }
+          }));
     }
 
     // SiLU(gate) * up

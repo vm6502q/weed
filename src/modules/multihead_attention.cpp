@@ -185,14 +185,19 @@ TensorPtr MultiHeadAttention::forward(const TensorPtr x) {
   if (W_gate) {
     projections.push_back(W_gate);
   }
-  if (indexer) {
-    if (x->requires_grad || indexer->q_norm->requires_grad) {
-      throw std::domain_error(
-          "MultiHeadAttention with a token indexer is only for inference!");
-    }
+  // The choice of tokens has no gradient. So, in training, its own projection
+  // must stay out of the autograd graph.
+  const bool is_training =
+      x->requires_grad || (indexer && indexer->q_norm->requires_grad);
+  if (indexer && !is_training) {
     projections.push_back(indexer->W_qk);
   }
-  const std::vector<TensorPtr> h = Linear::forward_many(x, projections);
+  std::vector<TensorPtr> h = Linear::forward_many(x, projections);
+  if (indexer && is_training) {
+    const LinearPtr &l = indexer->W_qk;
+    const TensorPtr xd = Tensor::detach(x);
+    h.push_back(l->weight ? (xd >> Tensor::detach(l->weight)) : l->forward(xd));
+  }
   TensorPtr Q = h[0U];
   TensorPtr K = h[1U];
   TensorPtr V = h[2U];
@@ -314,7 +319,7 @@ TensorPtr MultiHeadAttention::attend_quantized(
   const auto embed = [&](const std::vector<real1> &weight, const tcapint &t,
                          real1 *row) {
     if (!weight.empty()) {
-      dense_rms_norm(row, weight.data(), 1U, d, FP_NORM_EPSILON_F, row);
+      dense_rms_norm(row, weight.data(), 1U, d, (real1_f)RMSNorm::EPS, row);
     }
     const real1 *c = cosines.data() + t * pairs;
     const real1 *s = sines.data() + t * pairs;

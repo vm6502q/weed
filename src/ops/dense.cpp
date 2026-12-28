@@ -10,34 +10,41 @@
 // https://www.gnu.org/licenses/lgpl-3.0.en.html for details.
 
 #include "ops/dense.hpp"
+#include "common/parallel_for.hpp"
 #include "common/simd_clones.hpp"
 #include "storage/all_storage.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#if WEED_ENABLE_PTHREAD
+#include <future>
+#endif
 
 namespace Weed {
-real1 *dense_data(const TensorPtr &x) {
-  if (x->requires_grad || (x->storage->device != DeviceTag::CPU) ||
-      (x->storage->dtype != DType::REAL) || x->storage->is_sparse()) {
+real1 *dense_view(const Tensor &x) {
+  if ((x.storage->device != DeviceTag::CPU) ||
+      (x.storage->dtype != DType::REAL) || x.storage->is_sparse()) {
     return nullptr;
   }
   tcapint stride = 1U;
-  for (size_t i = 0U; i < x->shape.size(); ++i) {
-    if ((x->shape[i] > 1U) && (x->stride[i] != stride)) {
+  for (size_t i = 0U; i < x.shape.size(); ++i) {
+    if ((x.shape[i] > 1U) && (x.stride[i] != stride)) {
       return nullptr;
     }
-    stride *= x->shape[i];
+    stride *= x.shape[i];
   }
 
-  return static_cast<CpuRealStorage *>(x->storage.get())->data.get() +
-         x->offset;
+  return static_cast<CpuRealStorage *>(x.storage.get())->data.get() + x.offset;
+}
+
+real1 *dense_data(const TensorPtr &x) {
+  return x->requires_grad ? nullptr : dense_view(*x);
 }
 
 std::vector<real1> to_heap(const TensorPtr &x) {
   const size_t n = x->get_broadcast_size();
-  if (const real1 *d = dense_data(x)) {
+  if (const real1 *d = dense_view(*x)) {
     return std::vector<real1>(d, d + n);
   }
 
@@ -128,6 +135,42 @@ void dense_sigmoid(real1 *x, const size_t &n) {
   for (size_t i = 0U; i < n; ++i) {
     x[i] = ONE_R1 / one_plus_exp_neg(x[i]);
   }
+}
+
+void dense_jobs(const tcapint &jobs, const tcapint &work,
+                const std::function<void(const tcapint &)> &fn) {
+  const auto run = [&fn](const tcapint begin, const tcapint end) {
+    for (tcapint i = begin; i < end; ++i) {
+      fn(i);
+    }
+  };
+#if WEED_ENABLE_PTHREAD
+  const tcapint MIN_WORK = 1U << 18U;
+  const tcapint threads = std::min(
+      std::min((tcapint)pfControl.GetNumCores(), jobs), work / MIN_WORK);
+  std::vector<std::future<void>> futures;
+  const tcapint stride =
+      (threads > 1U) ? ((jobs + threads - 1U) / threads) : jobs;
+  for (tcapint i = stride; i < jobs; i += stride) {
+    futures.push_back(
+        std::async(std::launch::async, run, i, std::min(i + stride, jobs)));
+  }
+  run(0U, stride);
+  for (std::future<void> &f : futures) {
+    f.get();
+  }
+#else
+  run(0U, jobs);
+#endif
+}
+
+void dense_parts(
+    const size_t &n,
+    const std::function<void(const size_t &, const size_t &)> &fn) {
+  const size_t PART = 1U << 16U;
+  dense_jobs((n + PART - 1U) / PART, n, [&](const tcapint &i) {
+    fn(i * PART, std::min(n, (size_t)(i + 1U) * PART));
+  });
 }
 
 WEED_SIMD_CLONES

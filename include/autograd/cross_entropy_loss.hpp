@@ -11,7 +11,9 @@
 
 #pragma once
 
+#include "ops/dense_grad.hpp"
 #include "ops/embedding.hpp"
+#include "storage/all_storage.hpp"
 #include "tensors/tensor.hpp"
 
 namespace Weed {
@@ -20,6 +22,17 @@ namespace Weed {
  */
 static TensorPtr cross_entropy_loss(TensorPtr logits, SymbolTensorPtr targets) {
   // logits: [1, seq_len, vocab_size]
+  if (logits->storage->dtype == DType::REAL) {
+    const SymbolTensorPtr tc = targets->cast(DeviceTag::CPU);
+    const IntStorage &ids = *static_cast<IntStorage *>(tc->storage.get());
+    std::vector<symint> t(tc->get_broadcast_size());
+    for (size_t i = 0U; i < t.size(); ++i) {
+      t[i] = ids[tc->get_storage_index(i)];
+    }
+
+    return dense_cross_entropy(logits, t);
+  }
+
   const symint T = logits->shape[1];
   const symint V = logits->shape[2];
 

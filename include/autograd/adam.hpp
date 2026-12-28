@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "ops/dense_grad.hpp"
 #include "ops/in_place.hpp"
 #include "tensors/parameter.hpp"
 
@@ -86,6 +87,15 @@ inline void adam_step(Adam &opt, const std::vector<ParameterPtr> &params) {
     }
     AdamState &s = it->second;
     TensorPtr g = p->grad;
+    if (!g) {
+      // (See sgd_step(): this step didn't use the parameter.)
+      continue;
+    }
+    p->reset_broadcast();
+    if (dense_adam(p, g, s.m, s.v, opt.lr, opt.beta1, opt.beta2,
+                   bias_correction1, bias_correction2, opt.eps)) {
+      continue;
+    }
 
     // m = beta1 * m + (1 - beta1) * g
     s.m = opt.beta1 * s.m + (ONE_R1 - opt.beta1) * g;

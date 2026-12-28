@@ -15,7 +15,7 @@
 
 namespace Weed {
 /**
- * Gated delta net: the linear attention of Qwen3.5 and later (for inference)
+ * Gated delta net: the linear attention of Qwen3.5 and later
  *
  * Instead of keeping every key and value, each head keeps one matrix, S, of
  * fixed size. For a token with (normalized) query q, key k, and value v, a
@@ -27,6 +27,8 @@ namespace Weed {
  *
  * So, the time and memory for each token don't depend on how many came before.
  * Queries, keys, and values first go through a short, causal convolution.
+ *
+ * In training mode, every call starts a new sequence.
  */
 struct GatedDeltaNet : public Module {
   tcapint d_model;
@@ -100,6 +102,7 @@ struct GatedDeltaNet : public Module {
 
 private:
   void check() const;
+  TensorPtr forward_train(const TensorPtr &x);
 };
 typedef std::shared_ptr<GatedDeltaNet> GatedDeltaNetPtr;
 } // namespace Weed

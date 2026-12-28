@@ -13,6 +13,7 @@
 #include "common/serializer.hpp"
 #include "modules/quantized_linear.hpp"
 #include "ops/dense.hpp"
+#include "ops/dense_grad.hpp"
 
 #include <cmath>
 
@@ -133,13 +134,104 @@ void HyperConnection::add_to(std::vector<real1> &x, const std::vector<real1> &y,
   }
 }
 
-TensorPtr HyperConnection::forward(const TensorPtr x) {
-  if (x->requires_grad || norm->requires_grad) {
-    throw std::domain_error("HyperConnection is only for inference!");
+TensorPtr HyperConnection::mix_result(const TensorPtr &x,
+                                      TensorPtr *inject) const {
+  const TensorPtr n = dense_rms_norm_result(x, norm, streams, eps);
+  const real1 share = ONE_R1 / (real1)streams;
+
+  const TensorPtr down = W_down->forward(n);
+  const std::vector<real1> dv = to_heap(down);
+  std::vector<real1> h(dv.size());
+  for (size_t i = 0U; i < h.size(); ++i) {
+    const real1 v = share * dv[i];
+    h[i] = v * dense_sigmoid(v);
   }
+  const TensorPtr up = W_up->forward(dense_result(
+      h, down->shape, {down},
+      [dv, share](const std::vector<real1> &dy,
+                  const std::vector<real1 *> &dx) {
+        for (size_t i = 0U; i < dy.size(); ++i) {
+          dx[0U][i] += share * dy[i] * dense_silu_slope(share * dv[i]);
+        }
+      }));
+
+  if (inject) {
+    if (!W_inject) {
+      throw std::domain_error("This HyperConnection only mixes!");
+    }
+    *inject = W_inject->forward(n);
+  }
+
+  const std::vector<real1> nv = to_heap(n);
+  std::vector<real1> gate = to_heap(up);
+  dense_sigmoid(gate.data(), gate.size());
+  const size_t size = nv.size() / streams;
+  std::vector<real1> out(size, ZERO_R1);
+  for (size_t i = 0U; i < nv.size(); ++i) {
+    out[i % size] += share * gate[i] * nv[i];
+  }
+  std::vector<tcapint> shape = x->shape;
+  shape.back() = d_model;
+
+  return dense_result(
+      out, shape, {n, up},
+      [=](const std::vector<real1> &dy, const std::vector<real1 *> &dx) {
+        for (size_t i = 0U; i < nv.size(); ++i) {
+          const real1 g = share * gate[i] * dy[i % size];
+          if (dx[0U]) {
+            dx[0U][i] += g;
+          }
+          if (dx[1U]) {
+            dx[1U][i] += g * (ONE_R1 - gate[i]) * nv[i];
+          }
+        }
+      });
+}
+
+TensorPtr HyperConnection::add_result(const TensorPtr &x, const TensorPtr &y,
+                                      const TensorPtr &inject) const {
+  const std::vector<real1> yv = to_heap(y);
+  std::vector<real1> out = to_heap(x);
+  // Element (row r, stream s)
+  std::vector<real1> gate = to_heap(inject);
+  for (real1 &v : gate) {
+    v /= (real1)streams;
+  }
+  dense_sigmoid(gate.data(), gate.size());
+  const size_t rows = yv.size() / d_model;
+  for (size_t i = 0U; i < out.size(); ++i) {
+    const size_t s = i / yv.size();
+    out[i] += (real1)2 * gate[i % rows + s * rows] * yv[i % yv.size()];
+  }
+  const real1 share = ONE_R1 / (real1)streams;
+
+  return dense_result(
+      out, x->shape, {x, y, inject},
+      [=](const std::vector<real1> &dy, const std::vector<real1 *> &dx) {
+        for (size_t i = 0U; i < dy.size(); ++i) {
+          const size_t k = i % yv.size();
+          const size_t r = i % rows + (i / yv.size()) * rows;
+          const real1 g = (real1)2 * gate[r] * dy[i];
+          if (dx[0U]) {
+            dx[0U][i] += dy[i];
+          }
+          if (dx[1U]) {
+            dx[1U][k] += g;
+          }
+          if (dx[2U]) {
+            dx[2U][r] += share * (ONE_R1 - gate[r]) * g * yv[k];
+          }
+        }
+      });
+}
+
+TensorPtr HyperConnection::forward(const TensorPtr x) {
   if (x->shape.empty() || (x->shape.back() != (streams * d_model))) {
     throw std::invalid_argument(
         "HyperConnection input must have streams * d_model features!");
+  }
+  if (x->requires_grad || norm->requires_grad) {
+    return mix_result(x, nullptr);
   }
   std::vector<tcapint> shape = x->shape;
   shape.back() = d_model;

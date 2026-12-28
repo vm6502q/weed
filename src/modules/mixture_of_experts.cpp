@@ -13,6 +13,8 @@
 #include "common/parallel_for.hpp"
 #include "common/serializer.hpp"
 #include "modules/quantized_linear.hpp"
+#include "ops/dense.hpp"
+#include "ops/dense_grad.hpp"
 #include "storage/all_storage.hpp"
 
 #include <algorithm>
@@ -122,20 +124,17 @@ static std::vector<real1> forward_quantized(const SwiGLU &e,
 }
 
 TensorPtr MixtureOfExperts::forward(const TensorPtr x) {
-  if (x->requires_grad || router->weight->requires_grad) {
-    throw std::domain_error("MixtureOfExperts is only for inference!");
-  }
-
+  const bool is_training = x->requires_grad || router->weight->requires_grad;
   const tcapint rows = x->get_broadcast_size() / hidden_size;
-  const TensorPtr xc = Tensor::contiguous(x)->cast(DeviceTag::CPU);
+  const TensorPtr xc =
+      Tensor::contiguous(Tensor::detach(x))->cast(DeviceTag::CPU);
   const CpuRealStorage &xs = *static_cast<CpuRealStorage *>(xc->storage.get());
 
   const tcapint count = experts.size();
   const std::vector<real1> logits =
       router->forward_small(&(xs.data.get()[xc->offset]), rows);
 
-  // For every expert, the rows that it gets, and their weights
-  std::vector<std::vector<std::pair<tcapint, real1>>> jobs(count);
+  Jobs jobs(count);
   std::vector<real1_f> p(count);
   std::vector<tcapint> order(count);
   for (tcapint m = 0U; m < rows; ++m) {
@@ -162,6 +161,10 @@ TensorPtr MixtureOfExperts::forward(const TensorPtr x) {
     for (tcapint k = 0U; k < top_k; ++k) {
       jobs[order[k]].emplace_back(m, (real1)(p[order[k]] / total));
     }
+  }
+
+  if (is_training) {
+    return forward_train(x, jobs);
   }
 
   const auto gather = [&](const std::vector<std::pair<tcapint, real1>> &job) {
@@ -250,6 +253,118 @@ TensorPtr MixtureOfExperts::forward(const TensorPtr x) {
 
   return y +
          std::make_shared<Tensor>(g, gate_shape) * shared_expert->forward(x);
+}
+
+TensorPtr MixtureOfExperts::forward_train(const TensorPtr &x,
+                                          const Jobs &jobs) {
+  const tcapint d = hidden_size;
+  const tcapint rows = x->get_broadcast_size() / d;
+  const tcapint count = experts.size();
+  const std::vector<real1> xv = to_heap(x);
+
+  const TensorPtr logits = router->forward(x);
+  std::vector<TensorPtr> inputs{logits};
+  std::vector<tcapint> used; // the expert for each of the other inputs
+  std::vector<real1> out(rows * d, ZERO_R1);
+  for (tcapint e = 0U; e < count; ++e) {
+    const std::vector<std::pair<tcapint, real1>> &job = jobs[e];
+    const tcapint n = job.size();
+    if (!n) {
+      continue;
+    }
+    std::vector<real1> in(n * d);
+    for (tcapint j = 0U; j < d; ++j) {
+      for (tcapint i = 0U; i < n; ++i) {
+        in[i + j * n] = xv[job[i].first + j * rows];
+      }
+    }
+    std::vector<tcapint> from(n);
+    for (tcapint i = 0U; i < n; ++i) {
+      from[i] = job[i].first;
+    }
+    const TensorPtr y = experts[e]->forward(
+        dense_result(in, std::vector<tcapint>{n, d}, {x},
+                     [from, rows, n, d](const std::vector<real1> &dy,
+                                        const std::vector<real1 *> &dx) {
+                       for (tcapint j = 0U; j < d; ++j) {
+                         for (tcapint i = 0U; i < n; ++i) {
+                           dx[0U][from[i] + j * rows] += dy[i + j * n];
+                         }
+                       }
+                     }));
+    const std::vector<real1> yv = to_heap(y);
+    for (tcapint j = 0U; j < d; ++j) {
+      for (tcapint i = 0U; i < n; ++i) {
+        out[job[i].first + j * rows] += job[i].second * yv[i + j * n];
+      }
+    }
+    inputs.push_back(y);
+    used.push_back(e);
+  }
+
+  const bool is_norm = is_normalized;
+  const TensorPtr y = dense_result(
+      out, x->shape, inputs,
+      [=](const std::vector<real1> &dy, const std::vector<real1 *> &dx) {
+        // The gradient of the weight of each expert, for each row
+        std::vector<real1> g(rows * count, ZERO_R1);
+        std::vector<real1_f> total(rows, ZERO_R1_F);
+        for (size_t k = 0U; k < used.size(); ++k) {
+          const std::vector<std::pair<tcapint, real1>> &job = jobs[used[k]];
+          const tcapint n = job.size();
+          const std::vector<real1> yv = to_heap(inputs[k + 1U]);
+          real1 *dyk = dx[k + 1U];
+          for (tcapint i = 0U; i < n; ++i) {
+            const tcapint r = job[i].first;
+            const real1 w = job[i].second;
+            real1_f sum = ZERO_R1_F;
+            for (tcapint j = 0U; j < d; ++j) {
+              const real1 v = dy[r + j * rows];
+              sum += (real1_f)(v * yv[i + j * n]);
+              if (dyk) {
+                dyk[i + j * n] += w * v;
+              }
+            }
+            g[r + used[k] * rows] = (real1)sum;
+            total[r] += (real1_f)w * sum;
+          }
+        }
+        if (!dx[0U]) {
+          return;
+        }
+        // The weights are a softmax: of all experts, or of the chosen ones.
+        if (is_norm) {
+          for (const tcapint &e : used) {
+            for (const std::pair<tcapint, real1> &job : jobs[e]) {
+              const tcapint i = job.first + e * rows;
+              dx[0U][i] += job.second * (g[i] - (real1)total[job.first]);
+            }
+          }
+          return;
+        }
+        const std::vector<real1> z = to_heap(inputs[0U]);
+        for (tcapint r = 0U; r < rows; ++r) {
+          real1_f top = (real1_f)z[r];
+          for (tcapint e = 1U; e < count; ++e) {
+            top = std::max(top, (real1_f)z[r + e * rows]);
+          }
+          real1_f sum = ZERO_R1_F;
+          for (tcapint e = 0U; e < count; ++e) {
+            sum += std::exp((real1_f)z[r + e * rows] - top);
+          }
+          for (tcapint e = 0U; e < count; ++e) {
+            const tcapint i = r + e * rows;
+            dx[0U][i] += (real1)(std::exp((real1_f)z[i] - top) / sum *
+                                 ((real1_f)g[i] - total[r]));
+          }
+        }
+      });
+  if (!shared_expert) {
+    return y;
+  }
+
+  return y +
+         Tensor::sigmoid(shared_gate->forward(x)) * shared_expert->forward(x);
 }
 
 void MixtureOfExperts::save(std::ostream &os) const {

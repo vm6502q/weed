@@ -11,6 +11,7 @@
 
 #include "ops/in_place.hpp"
 #include "common/parallel_for.hpp"
+#include "ops/dense.hpp"
 #include "ops/util.hpp"
 #include "tensors/flat_tensors.hpp"
 
@@ -48,7 +49,24 @@ static void cpu_add(Tensor &a, const Tensor &b) {
   ADD_KERNEL();
   SPARSE_CPU_2_SWITCH(T3);
 }
+// The most common case: a += scale * b, if both are plain arrays
+static bool dense_in_place(const real1 &scale, Tensor &a, const Tensor &b) {
+  real1 *x = dense_view(a);
+  const real1 *y = dense_view(b);
+  if (!x || !y) {
+    return false;
+  }
+  dense_parts(a.get_broadcast_size(),
+              [&](const size_t &begin, const size_t &end) {
+                dense_axpy(scale, y + begin, x + begin, end - begin);
+              });
+
+  return true;
+}
 static inline void cpu_real_add(Tensor &a, const Tensor &b) {
+  if (dense_in_place(ONE_R1, a, b)) {
+    return;
+  }
   cpu_add<RealTensor, RealTensor, SparseCpuRealStorage>(a, b);
 }
 static inline void cpu_complex_add(Tensor &a, const Tensor &b) {
@@ -79,6 +97,9 @@ static void cpu_sub(Tensor &a, const Tensor &b) {
   SPARSE_CPU_2_SWITCH(T3);
 }
 static inline void cpu_real_sub(Tensor &a, const Tensor &b) {
+  if (dense_in_place(-ONE_R1, a, b)) {
+    return;
+  }
   cpu_sub<RealTensor, RealTensor, SparseCpuRealStorage>(a, b);
 }
 static inline void cpu_complex_sub(Tensor &a, const Tensor &b) {

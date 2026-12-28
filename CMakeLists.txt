@@ -53,6 +53,7 @@ add_library (weed STATIC
     src/ops/commuting.cpp
     src/ops/copy_broadcast.cpp
     src/ops/dense.cpp
+    src/ops/dense_grad.cpp
     src/ops/div.cpp
     src/ops/embedding.cpp
     src/ops/in_place.cpp
@@ -294,6 +295,8 @@ install (FILES
     include/ops/clamp.hpp
     include/ops/commuting.hpp
     include/ops/copy_broadcast.hpp
+    include/ops/dense.hpp
+    include/ops/dense_grad.hpp
     include/ops/div.hpp
     include/ops/embedding.hpp
     include/ops/in_place.hpp

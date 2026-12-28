@@ -65,12 +65,15 @@ private:
 typedef std::shared_ptr<RowTable> RowTablePtr;
 
 /**
- * Features for each token and the few before it, from a table (like for Qwen4),
- * for inference
+ * Features for each token and the few before it, from a table (like for Qwen4)
  *
  * Each sequence of 2, 3, ..., ngram_size tokens is hashed to several rows of
  * the table. Projections of these are a value, which is added to every residual
  * stream, and keys, which decide by how much for each.
+ *
+ * In training mode, every call starts new sequences, and the table stays as it
+ * is. (It is most of the parameters of a model, and few of its rows would
+ * change.)
  */
 struct NgramLayer : public Module {
   tcapint d_model;
@@ -146,6 +149,14 @@ struct NgramLayer : public Module {
    * Load all that follows the module type
    */
   static ModulePtr load_ngram(std::istream &is);
+
+private:
+  /**
+   * The rows of the table for each of the token ids: [B, T, heads() *
+   * table->dim], in column-major order
+   */
+  std::vector<real1> look_up(const tcapint &B, const tcapint &T);
+  TensorPtr forward_train(const TensorPtr &x);
 };
 typedef std::shared_ptr<NgramLayer> NgramLayerPtr;
 } // namespace Weed
