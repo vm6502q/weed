@@ -100,7 +100,7 @@ template <typename T> struct GpuStorage : TypedStorage<T> {
                            sizeof(T) * n, d);
   }
 
-  T operator[](const tcapint &idx) const = 0;
+  T operator[](const tcapint &idx) const override = 0;
 
   void write(const tcapint &idx, const T &val) override {
     throw std::domain_error("Don't use GPU-based Storage::write()!");
