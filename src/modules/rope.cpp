@@ -13,10 +13,30 @@
 #include "common/serializer.hpp"
 #include "ops/in_place.hpp"
 
+#include <map>
+#include <mutex>
+#include <tuple>
+
 // Rotary Position Embedding (contributed by Anthropic Claude)
 
 namespace Weed {
+typedef std::tuple<tcapint, tcapint, real1_f> RoPEKey;
+typedef std::pair<std::weak_ptr<Tensor>, std::weak_ptr<Tensor>> RoPETables;
+
 void RoPE::_build_tables() {
+  // Every layer of a model has the same tables, which can be large (over 40 MB
+  // for 40960 positions), so share them for as long as any layer uses them.
+  // (They are never written to, after this.)
+  static std::mutex cache_mutex;
+  static std::map<RoPEKey, RoPETables> cache;
+  const std::lock_guard<std::mutex> lock(cache_mutex);
+  RoPETables &shared = cache[RoPEKey(head_dim, max_seq_len, base)];
+  cos_table = shared.first.lock();
+  sin_table = shared.second.lock();
+  if (cos_table && sin_table) {
+    return;
+  }
+
   // Precompute theta_i = base^(-2i/head_dim) for i in [0, head_dim/2)
   // then for each position pos and each i:
   // angle = pos * theta_i
@@ -49,6 +69,7 @@ void RoPE::_build_tables() {
       cos_data, std::vector<tcapint>{max_seq_len, head_dim}, false);
   sin_table = std::make_shared<Tensor>(
       sin_data, std::vector<tcapint>{max_seq_len, head_dim}, false);
+  shared = RoPETables(cos_table, sin_table);
 }
 
 TensorPtr RoPE::_rotate_half(const TensorPtr x) {

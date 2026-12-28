@@ -11,6 +11,7 @@
 // https://www.gnu.org/licenses/lgpl-3.en.html for details.
 
 #include <iostream>
+#include <sstream>
 
 #include "catch.hpp"
 
@@ -1533,6 +1534,145 @@ TEST_CASE("test_qwen_kv_cache_matches_full_pass") {
   const std::vector<symint> tokens{3, 1, 4, 1, 5, 2, 6, 0};
   check_kv_cache_matches_full(model, tokens, {3U, 1U, 1U, 1U, 1U, 1U}, vocab);
   check_kv_cache_matches_full(model, tokens, {2U, 4U, 2U}, vocab);
+}
+
+TEST_CASE("test_qk_norm_attention") {
+  const tcapint vocab = 7U, d_model = 8U, d_ff = 16U, heads = 4U, kv_heads = 2U;
+  std::vector<ModulePtr> layers{test_embedding(vocab, d_model)};
+  for (int i = 0; i < 2; ++i) {
+    QwenDecoderLayerPtr l =
+        std::make_shared<QwenDecoderLayer>(d_model, heads, kv_heads, d_ff, 16U);
+    l->self_attn->kv_quant_bits = 0; // exact KV cache
+    RMSNormPtr q_norm = std::make_shared<RMSNorm>(2U);
+    RMSNormPtr k_norm = std::make_shared<RMSNorm>(2U);
+    q_norm->weight = std::make_shared<Parameter>(
+        std::vector<real1>{R(1.5), R(0.7)}, std::vector<tcapint>{2U});
+    k_norm->weight = std::make_shared<Parameter>(
+        std::vector<real1>{R(0.5), R(2)}, std::vector<tcapint>{2U});
+    l->self_attn->set_qk_norm(q_norm, k_norm);
+    l->_register_params();
+    layers.push_back(l);
+  }
+  layers.push_back(std::make_shared<Linear>(d_model, vocab, false, true,
+                                            DType::REAL, TEST_DTAG));
+  Sequential model(layers);
+
+  const std::vector<symint> tokens{3, 1, 4, 1, 5, 2, 6, 0};
+  check_kv_cache_matches_full(model, tokens, {3U, 1U, 1U, 1U, 1U, 1U}, vocab);
+  check_kv_cache_matches_full(model, tokens, {2U, 4U, 2U}, vocab);
+
+  // The norms are saved and loaded
+  model.reset_cache();
+  const std::vector<real1_f> y =
+      to_vector(model.forward(token_tensor(tokens, 0U, tokens.size())));
+  std::stringstream ss;
+  model.save(ss);
+  ModulePtr loaded = Module::load(ss);
+  loaded->eval();
+  REQUIRE(loaded->parameters().size() == model.parameters().size());
+  const std::vector<real1_f> y2 =
+      to_vector(loaded->forward(token_tensor(tokens, 0U, tokens.size())));
+  REQUIRE(y.size() == y2.size());
+  for (size_t i = 0U; i < y.size(); ++i) {
+    REQUIRE_FLOAT(y[i], y2[i]);
+  }
+
+  // They matter to the output
+  QwenDecoderLayer *l = static_cast<QwenDecoderLayer *>(layers[1].get());
+  l->self_attn->set_qk_norm(nullptr, nullptr);
+  model.reset_cache();
+  const std::vector<real1_f> y3 =
+      to_vector(model.forward(token_tensor(tokens, 0U, tokens.size())));
+  real1_f diff = 0;
+  for (size_t i = 0U; i < y.size(); ++i) {
+    diff = std::max(diff, std::abs(y[i] - y3[i]));
+  }
+  REQUIRE(diff > 1e-3f);
+  REQUIRE_THROWS(
+      l->self_attn->set_qk_norm(std::make_shared<RMSNorm>(2U), nullptr));
+}
+
+TEST_CASE("test_quantized_kv_cache_rows") {
+  // Rows like the keys of a real model: a large offset that is common to every
+  // position of a stream, very different norms, and an outlier at the start
+  const tcapint streams = 2U, d = 32U, positions = 100U;
+  std::vector<std::vector<real1>> rows;
+  std::vector<real1_f> noise; // expected size of each row, without its offset
+  for (tcapint r = 0U; r < (positions * streams); ++r) {
+    const tcapint s = r % streams;
+    const real1_f scale =
+        ((r < streams) ? 100.0f : 1.0f) * (s ? 0.01f : 1.0f) * (1U + (r % 3U));
+    std::vector<real1> v(d);
+    for (tcapint j = 0U; j < d; ++j) {
+      const double x = std::sin(1.7 * (double)(r * d + j) + 0.3 * (double)r);
+      v[j] = (real1)(scale * x + (s ? 0.05 : 5.0) * std::cos(2.1 * j));
+    }
+    rows.push_back(v);
+    noise.push_back(scale * std::sqrt(0.5f));
+  }
+
+  const int bits[4U] = {2, 4, 6, 8};
+  const real1_f tol[4U] = {0.6f, 0.2f, 0.06f, 0.02f};
+  for (int b = 0; b < 4; ++b) {
+    QuantizedKVCache c;
+    c.allocate(positions, streams, d, bits[b]);
+    for (tcapint r = 0U; r < rows.size(); ++r) {
+      c.write_row(r, rows[r].data());
+    }
+    std::vector<real1> m(rows.size() * d);
+    c.read_columns(rows.size(), m.data());
+    for (tcapint r = 0U; r < rows.size(); ++r) {
+      real1_f err = 0;
+      for (tcapint j = 0U; j < d; ++j) {
+        const real1_f e = (real1_f)(m[r + rows.size() * j] - rows[r][j]);
+        err += e * e;
+      }
+      err = std::sqrt(err / d);
+      if (r < c.exact_rows) {
+        REQUIRE(err == 0);
+      } else {
+        REQUIRE(err < (tol[b] * noise[r]));
+      }
+    }
+  }
+
+  QuantizedKVCache c;
+  REQUIRE_THROWS(c.allocate(positions, streams, d, 17));
+  // Shorter than the positions that are kept exactly
+  c.allocate(3U, streams, d, 4);
+  c.write_row(5U, rows[5U].data());
+  std::vector<real1> v(d);
+  c.read_row(5U, v.data());
+  REQUIRE(v == rows[5U]);
+}
+
+TEST_CASE("test_qwen_quantized_kv_cache_is_close_to_exact") {
+  const tcapint vocab = 7U, d_model = 32U, d_ff = 32U, heads = 4U;
+  QwenDecoderLayerPtr l =
+      std::make_shared<QwenDecoderLayer>(d_model, heads, 2U, d_ff, 64U);
+  Sequential model({test_embedding(vocab, d_model), l});
+  model.eval();
+  std::vector<symint> tokens;
+  for (int i = 0; i < 60; ++i) {
+    tokens.push_back((i * i + 3 * i) % 7);
+  }
+  l->self_attn->kv_quant_bits = 0;
+  const std::vector<real1_f> y =
+      to_vector(model.forward(token_tensor(tokens, 0U, 60U)));
+
+  for (int run = 0; run < 2; ++run) {
+    model.reset_cache();
+    l->self_attn->kv_quant_bits = 8;
+    for (size_t t = 0U; t < 60U; t += 20U) {
+      const std::vector<real1_f> part =
+          to_vector(model.forward(token_tensor(tokens, t, 20U)));
+      for (size_t i = 0U; i < 20U; ++i) {
+        for (tcapint o = 0U; o < d_model; ++o) {
+          REQUIRE(std::abs(part[i + 20U * o] - y[(t + i) + 60U * o]) < 0.05f);
+        }
+      }
+    }
+  }
 }
 
 TEST_CASE("test_transformer_kv_cache_overflow_throws") {

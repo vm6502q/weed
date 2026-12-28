@@ -51,6 +51,8 @@ enum ModuleType {
   RMS_NORM_T = 30,
   ROPE_T = 31,
   SWIGLU_T = 32,
-  QWEN_DECODER_LAYER_T = 33
+  QWEN_DECODER_LAYER_T = 33,
+  // MULTIHEAD_ATTENTION_T, followed by its query and key norms (like Qwen3)
+  MULTIHEAD_ATTENTION_QK_NORM_T = 34
 };
 } // namespace Weed

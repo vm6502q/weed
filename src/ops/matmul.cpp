@@ -171,6 +171,24 @@ static inline void cpu_real(const Tensor &a, const Tensor &b, Tensor &out) {
     auto *b_store = static_cast<CpuRealStorage *>(b.storage.get());
     auto *o_store = static_cast<CpuRealStorage *>(out.storage.get());
 
+    if (d.M == 1U) {
+      // A single row, like one token in KV-cached text generation: gemm would
+      // pack (copy) all of B for it, which costs more than the product itself.
+#if WEED_FPPOW == 5
+      cblas_sgemv(
+#else
+      cblas_dgemv(
+#endif
+          CblasColMajor, b_n ? CblasTrans : CblasNoTrans,
+          (blasint)(b_n ? d.K : d.N), (blasint)(b_n ? d.N : d.K), ONE_R1_F,
+          b_store->data.get() + d.B_o, (blasint)ldb,
+          a_store->data.get() + d.A_o, (blasint)((d.K == 1U) ? 1U : d.A_s1),
+          ZERO_R1_F, o_store->data.get() + d.O_o,
+          (blasint)((d.N == 1U) ? 1U : d.O_s1));
+
+      return;
+    }
+
 #if WEED_FPPOW == 5
     cblas_sgemm(
 #else
@@ -190,7 +208,47 @@ static inline void cpu_real(const Tensor &a, const Tensor &b, Tensor &out) {
 
     return;
   }
-  // Fall through to hand-rolled for non-contiguous cases
+
+  if (is_dense && (d.M > 0U) && (d.N > 0U) && (d.K > 0U)) {
+    // Views with other strides, like the batches of heads in attention, are
+    // copied into contiguous matrices. (This is far less work than the
+    // hand-rolled product.)
+    auto pack = [](const Tensor &t, const tcapint &rows, const tcapint &cols) {
+      const real1 *src =
+          static_cast<CpuRealStorage *>(t.storage.get())->data.get() + t.offset;
+      std::vector<real1> v(rows * cols);
+      for (tcapint j = 0U; j < cols; ++j) {
+        for (tcapint i = 0U; i < rows; ++i) {
+          v[i + j * rows] = src[i * t.stride[0U] + j * t.stride[1U]];
+        }
+      }
+
+      return v;
+    };
+    const std::vector<real1> a_pack = pack(a, d.M, d.K);
+    const std::vector<real1> b_pack = pack(b, d.K, d.N);
+    std::vector<real1> o_pack(d.M * d.N);
+
+#if WEED_FPPOW == 5
+    cblas_sgemm(
+#else
+    cblas_dgemm(
+#endif
+        CblasColMajor, CblasNoTrans, CblasNoTrans, (blasint)d.M, (blasint)d.N,
+        (blasint)d.K, ONE_R1_F, a_pack.data(), (blasint)d.M, b_pack.data(),
+        (blasint)d.K, ZERO_R1_F, o_pack.data(), (blasint)d.M);
+
+    real1 *dst =
+        static_cast<CpuRealStorage *>(out.storage.get())->data.get() + d.O_o;
+    for (tcapint j = 0U; j < d.N; ++j) {
+      for (tcapint i = 0U; i < d.M; ++i) {
+        dst[i * d.O_s0 + j * d.O_s1] = o_pack[i + j * d.M];
+      }
+    }
+
+    return;
+  }
+  // Fall through to hand-rolled for sparse operands
 #endif
   cpu<RealStorage, RealStorage, RealStorage, real1>(a, b, out);
 }

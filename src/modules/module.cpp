@@ -228,6 +228,7 @@ ModulePtr Module::load(std::istream &is) {
 
     return r;
   }
+  case ModuleType::MULTIHEAD_ATTENTION_QK_NORM_T:
   case ModuleType::MULTIHEAD_ATTENTION_T: {
     MultiHeadAttentionPtr m = std::make_shared<MultiHeadAttention>();
     Serializer::read_real1_f(is, m->mask_val);
@@ -248,6 +249,11 @@ ModulePtr Module::load(std::istream &is) {
     Serializer::read_bool(is, has_rope);
     if (has_rope) {
       m->rope = std::dynamic_pointer_cast<RoPE>(Module::load(is));
+    }
+    if (mtype == ModuleType::MULTIHEAD_ATTENTION_QK_NORM_T) {
+      RMSNormPtr q_norm = std::dynamic_pointer_cast<RMSNorm>(Module::load(is));
+      RMSNormPtr k_norm = std::dynamic_pointer_cast<RMSNorm>(Module::load(is));
+      m->set_qk_norm(q_norm, k_norm);
     }
     m->_register_params();
 

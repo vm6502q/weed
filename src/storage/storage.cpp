@@ -41,11 +41,15 @@ StoragePtr Storage::load(std::istream &is) {
 
   switch (stype) {
   case StorageType::REAL_CPU_DENSE: {
-    std::vector<real1> v(size);
-    for (tcapint i = 0U; i < size; ++i) {
-      Serializer::read_real(is, v[i]);
+    // (Read in bulk, straight into the storage: element by element, a model
+    // with billions of parameters takes minutes and twice the memory.)
+    CpuRealStoragePtr s = std::make_shared<CpuRealStorage>(size);
+    is.read(reinterpret_cast<char *>(s->data.get()),
+            (std::streamsize)(sizeof(real1) * size));
+    if (!is) {
+      throw std::runtime_error("Unexpected end of file in Storage::load!");
     }
-    return std::make_shared<CpuRealStorage>(v);
+    return s;
   }
   case StorageType::COMPLEX_CPU_DENSE: {
     std::vector<complex> v(size);

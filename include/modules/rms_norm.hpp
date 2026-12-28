@@ -36,6 +36,8 @@ struct RMSNorm : public Module {
                  real1_f(0.5f))) *
            weight;
   }
+  void migrate_cpu() override { weight->storage = weight->storage->cpu(); }
+  void migrate_gpu() override { weight->storage = weight->storage->gpu(); }
   void save(std::ostream &os) const override {
     Module::save(os);
     Serializer::write_symint(os, axis);

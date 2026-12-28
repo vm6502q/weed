@@ -16,23 +16,53 @@
 #pragma once
 
 #include "modules/linear.hpp"
+#include "modules/rms_norm.hpp"
 #include "modules/rope.hpp"
 
 namespace Weed {
+/**
+ * TurboQuant-style vector quantization of keys or values, which must already be
+ * randomly rotated. After the rotation, the coordinates of any one vector are
+ * close to normally distributed, but only relative to that vector's own norm,
+ * so each row has its own scale, next to "bits" bits per coordinate.
+ *
+ * Rows are written in order. Each sequence position has one row for each of the
+ * "streams" (which are the pairs of batch and head). Two things keep attention
+ * accurate at low bit counts:
+ *
+ * - The keys of a head can share a large common offset. (For Qwen3, it is
+ *   around 90% of their energy.) An offset has no effect on attention, but, if
+ *   it were quantized, its rounding error would drown out the differences
+ *   between keys. So, the average over the first positions is subtracted.
+ * - The first EXACT_POSITIONS are not quantized. They supply that average, and
+ *   the very first token, on which many heads "park" their attention, is
+ *   typically an outlier.
+ */
 struct QuantizedKVCache {
+  static constexpr tcapint EXACT_POSITIONS = 32U;
+
   std::vector<symint> packed;
-  real1 block_scale =
-      ONE_R1; // single RMS scale — replaces per-coord scales vector
-  tcapint outer = 0U;
+  std::vector<real1> scales;  // one for each quantized row
+  std::vector<real1> exact;   // the first rows, not quantized
+  std::vector<real1> centers; // one row for each stream
+  tcapint streams = 0U;
   tcapint d = 0U;
-  tcapint max_outer = 0U;
+  tcapint exact_rows = 0U;
   int bits = 0;
 
-  const int values_per_word() const { return (int)(sizeof(symint) * 8) / bits; }
+  int values_per_word() const { return (int)(sizeof(symint) * 8) / bits; }
 
-  void allocate(const tcapint max_outer_, const tcapint d_, const int bits_);
+  void allocate(const tcapint max_positions, const tcapint streams_,
+                const tcapint d_, const int bits_);
   void write_row(const tcapint row, const real1 *vals);
   void read_row(const tcapint row, real1 *vals) const;
+  /**
+   * Read the first "rows" rows, as a column-major matrix, [rows, d]
+   */
+  void read_columns(const tcapint rows, real1 *vals) const;
+
+private:
+  void set_centers();
 };
 
 /**
@@ -51,6 +81,11 @@ struct MultiHeadAttention : public Module {
   LinearPtr W_o;
 
   RoPEPtr rope;
+
+  // Optional norms over head_dim, applied to each query and key head before
+  // RoPE (like for Qwen3). Set both or neither, with set_qk_norm().
+  RMSNormPtr q_norm;
+  RMSNormPtr k_norm;
 
   // KV cache — either float (kv_quant_bits==0) or quantized
   bool use_kv_cache;
@@ -127,6 +162,25 @@ struct MultiHeadAttention : public Module {
     add(W_k->parameters());
     add(W_v->parameters());
     add(W_o->parameters());
+    if (q_norm) {
+      add(q_norm->parameters());
+      add(k_norm->parameters());
+    }
+  }
+
+  /**
+   * Set (or, with null pointers, remove) the query and key norms
+   */
+  void set_qk_norm(RMSNormPtr q, RMSNormPtr k) {
+    if (!q != !k) {
+      throw std::invalid_argument(
+          "MultiHeadAttention needs both query and key norms, or neither!");
+    }
+    q_norm = q;
+    k_norm = k;
+    // Files without these norms keep the original format.
+    mtype = q ? MULTIHEAD_ATTENTION_QK_NORM_T : MULTIHEAD_ATTENTION_T;
+    _register_params();
   }
 
   std::vector<ParameterPtr> parameters() override { return param_vector; }
@@ -136,6 +190,10 @@ struct MultiHeadAttention : public Module {
     W_k->train();
     W_v->train();
     W_o->train();
+    if (q_norm) {
+      q_norm->train();
+      k_norm->train();
+    }
     if (rope) {
       rope->train();
     }
@@ -145,6 +203,10 @@ struct MultiHeadAttention : public Module {
     W_k->eval();
     W_v->eval();
     W_o->eval();
+    if (q_norm) {
+      q_norm->eval();
+      k_norm->eval();
+    }
     if (rope) {
       rope->eval();
     }
@@ -189,6 +251,10 @@ struct MultiHeadAttention : public Module {
     W_k->migrate_cpu();
     W_v->migrate_cpu();
     W_o->migrate_cpu();
+    if (q_norm) {
+      q_norm->migrate_cpu();
+      k_norm->migrate_cpu();
+    }
     if (rope) {
       rope->migrate_cpu();
     }
@@ -198,6 +264,10 @@ struct MultiHeadAttention : public Module {
     W_k->migrate_gpu();
     W_v->migrate_gpu();
     W_o->migrate_gpu();
+    if (q_norm) {
+      q_norm->migrate_gpu();
+      k_norm->migrate_gpu();
+    }
     if (rope) {
       rope->migrate_gpu();
     }
