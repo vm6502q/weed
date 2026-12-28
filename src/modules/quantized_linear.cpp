@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #if WEED_ENABLE_PTHREAD
 #include <future>
 #endif
@@ -335,27 +336,47 @@ bool QuantizedLinear::load_gpu() {
         dev.get(), [d = dev, bytes](GpuDevice *) { d->SubtractAlloc(bytes); });
     // On the GPU, neighboring columns are processed together, so interleave
     // them: [out_features, 32-bit words] and [out_features, blocks].
-    const size_t words = column_bytes() >> 2U;
-    std::vector<uint32_t> c(words * out_features);
-    std::vector<real1> s(blocks * out_features);
-    for (tcapint n = 0U; n < out_features; ++n) {
-      const int8_t *col = codes.data() + n * column_bytes();
-      for (size_t w = 0U; w < words; ++w) {
-        uint32_t v = 0U;
-        for (size_t i = 0U; i < 4U; ++i) {
-          v |= ((uint32_t)(uint8_t)col[(w << 2U) | i]) << (i << 3U);
+    const size_t col_bytes = column_bytes();
+    const size_t words = col_bytes >> 2U;
+    const size_t code_count = words * out_features;
+    const size_t scale_count = blocks * out_features;
+    // (Not std::vector, which would first fill all of this with zeros, on one
+    // thread.)
+    const std::unique_ptr<uint32_t[]> c(new uint32_t[code_count]);
+    const std::unique_ptr<real1[]> s(new real1[scale_count]);
+    // Work on small tiles, since every step in one of the two directions is far
+    // away in memory.
+    constexpr size_t COLUMNS = 64U;
+    constexpr size_t WORDS = 16U;
+    for_columns(code_count << 2U, [&](const tcapint begin, const tcapint end) {
+      for (size_t n0 = begin; n0 < end; n0 += COLUMNS) {
+        const size_t n1 = std::min(n0 + COLUMNS, (size_t)end);
+        for (size_t w0 = 0U; w0 < words; w0 += WORDS) {
+          const size_t w1 = std::min(w0 + WORDS, words);
+          for (size_t n = n0; n < n1; ++n) {
+            const uint8_t *col =
+                reinterpret_cast<const uint8_t *>(codes.data()) + n * col_bytes;
+            for (size_t w = w0; w < w1; ++w) {
+              const uint8_t *p = col + (w << 2U);
+              c[n + w * out_features] =
+                  (uint32_t)p[0U] | ((uint32_t)p[1U] << 8U) |
+                  ((uint32_t)p[2U] << 16U) | ((uint32_t)p[3U] << 24U);
+            }
+          }
         }
-        c[n + w * out_features] = v;
+        for (size_t b = 0U; b < blocks; ++b) {
+          for (size_t n = n0; n < n1; ++n) {
+            s[n + b * out_features] = scales[b + n * blocks];
+          }
+        }
       }
-      for (tcapint b = 0U; b < blocks; ++b) {
-        s[n + b * out_features] = scales[b + n * blocks];
-      }
-    }
+    });
     tcapint args[2U] = {blocks, (tcapint)bits};
     const cl_mem_flags flags = CL_MEM_COPY_HOST_PTR | CL_MEM_READ_ONLY;
-    scale_buffer = dev->MakeBuffer(flags, sizeof(real1) * s.size(), s.data());
+    scale_buffer = dev->MakeBuffer(flags, sizeof(real1) * scale_count, s.get());
     arg_buffer = dev->MakeBuffer(flags, sizeof(args), args);
-    code_buffer = dev->MakeBuffer(flags, sizeof(uint32_t) * c.size(), c.data());
+    code_buffer =
+        dev->MakeBuffer(flags, sizeof(uint32_t) * code_count, c.get());
   } catch (const std::exception &e) {
     std::cout << "Can't put a quantized matrix on the GPU, so it stays on the "
                  "CPU: "
