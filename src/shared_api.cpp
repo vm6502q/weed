@@ -221,6 +221,9 @@ MICROSOFT_QUANTUM_DECL void save_module(_In_ uintw mid, _In_ const char *f) {
     module_results[mid]->m->train();
     module_results[mid]->m->save(o);
     o.close();
+    if (!o) {
+      throw std::runtime_error(std::string("Can't write model file: ") + f);
+    }
     // Loaded modules are otherwise always in evaluation mode, between calls.
     module_results[mid]->m->eval();
   } catch (const std::exception &ex) {
@@ -519,5 +522,32 @@ MICROSOFT_QUANTUM_DECL void set_kv_rotation(_In_ uintw mid, _In_ uintw type,
     std::cout << ex.what() << std::endl;
     module_results[mid]->error = 1;
   }
+}
+
+/// Convert weights to 4 or 8 bits, or (for 0) back to full precision
+MICROSOFT_QUANTUM_DECL uintw convert_weights(_In_ uintw mid, _In_ uintw bits,
+                                             _In_ uintw type, _In_ uintw seed) {
+  MODULE_LOCK_GUARD_INT(mid);
+  ModuleResult &r = *(module_results[mid]);
+  r.error = 0;
+  uintw converted = 0U;
+  try {
+    WeightFormat f((bits > 8U) ? -1 : (int)bits,
+                   (type > (uintw)HAAR_ROTATION) ? (RotationType)-1
+                                                 : (RotationType)type,
+                   seed);
+    // These would refer to the old parameters.
+    r.adam = nullptr;
+    r.t = nullptr;
+    r.m->reset_cache();
+    r.m = Module::convert_weights(r.m, f);
+    r.m->eval();
+    converted = (uintw)f.converted;
+  } catch (const std::exception &ex) {
+    std::cout << ex.what() << std::endl;
+    r.error = 1;
+  }
+
+  return converted;
 }
 }

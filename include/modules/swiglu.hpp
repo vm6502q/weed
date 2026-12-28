@@ -70,6 +70,13 @@ struct SwiGLU : public Module {
     down_proj->migrate_gpu();
   }
 
+  void convert_weights(WeightFormat &f) override {
+    convert_linear(gate_proj, f);
+    convert_linear(up_proj, f);
+    convert_linear(down_proj, f);
+    _register_params();
+  }
+
   TensorPtr forward(const TensorPtr x) override {
     TensorPtr gate = gate_proj->forward(x);
     TensorPtr up = up_proj->forward(x);

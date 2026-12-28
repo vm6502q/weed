@@ -60,6 +60,11 @@ struct GRU : public Module {
     W_h->migrate_gpu();
   }
 
+  void convert_weights(WeightFormat &f) override {
+    convert_linear(W_x, f);
+    convert_linear(W_h, f);
+  }
+
   TensorPtr forward(const TensorPtr) override;
 
   void save(std::ostream &) const override;

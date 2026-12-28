@@ -45,8 +45,7 @@ StoragePtr CpuRealStorage::Upcast(const DType &dt) {
 }
 void CpuRealStorage::save(std::ostream &os) const {
   Storage::save(os);
-  for (tcapint i = 0U; i < size; ++i) {
-    Serializer::write_real(os, data[i]);
-  }
+  os.write(reinterpret_cast<const char *>(data.get()),
+           (std::streamsize)(sizeof(real1) * size));
 }
 } // namespace Weed

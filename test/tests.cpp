@@ -22,8 +22,10 @@
 #include "autograd/sgd.hpp"
 #include "autograd/zero_grad.hpp"
 #include "modules/embedding.hpp"
+#include "modules/gru.hpp"
 #include "modules/learned_positional_encoding.hpp"
 #include "modules/linear.hpp"
+#include "modules/lstm.hpp"
 #include "modules/positional_encoding.hpp"
 #include "modules/quantized_linear.hpp"
 #include "modules/qwen_decoder_layer.hpp"
@@ -2250,5 +2252,165 @@ TEST_CASE("test_quantized_linear") {
       }
     }
     REQUIRE_THROWS(QuantizedLinear(l, 5));
+  }
+}
+
+TEST_CASE("test_convert_weights") {
+  const tcapint vocab = 7U, d_model = 32U, heads = 4U, seq = 6U;
+  std::vector<symint> tokens;
+  for (tcapint i = 0U; i < seq; ++i) {
+    tokens.push_back((symint)((i * i + 3U * i) % vocab));
+  }
+  auto run = [&](const ModulePtr &m) {
+    m->reset_cache();
+    m->eval();
+    return to_vector(m->forward(token_tensor(tokens, 0U, seq)));
+  };
+  auto error = [](const std::vector<real1_f> &a,
+                  const std::vector<real1_f> &b) {
+    REQUIRE(a.size() == b.size());
+    double e = 0.0, n = 0.0;
+    for (size_t i = 0U; i < a.size(); ++i) {
+      e += (a[i] - b[i]) * (a[i] - b[i]);
+      n += b[i] * b[i];
+    }
+    return std::sqrt(e / n);
+  };
+  auto bytes = [](const ModulePtr &m) {
+    std::stringstream ss;
+    m->save(ss);
+    return ss.str();
+  };
+
+  for (const bool is_qwen : {false, true}) {
+    ModulePtr layer;
+    if (is_qwen) {
+      layer = std::make_shared<QwenDecoderLayer>(d_model, heads, 2U, 48U, 64U);
+    } else {
+      layer = std::make_shared<TransformerEncoderLayer>(d_model, heads, 48U,
+                                                        TEST_DTAG);
+    }
+    // (The last layer has nothing around it but the Sequential.)
+    ModulePtr m = std::make_shared<Sequential>(std::vector<ModulePtr>{
+        test_embedding(vocab, d_model), layer,
+        std::make_shared<Linear>(d_model, vocab, true, true, DType::REAL,
+                                 TEST_DTAG)});
+    const tcapint matrices = is_qwen ? 8U : 7U;
+    const size_t params = m->parameters().size();
+    const std::vector<real1_f> y = run(m);
+
+    // Nothing to restore
+    WeightFormat full(0);
+    REQUIRE(Module::convert_weights(m, full) == m);
+    REQUIRE(full.converted == 0U);
+
+    WeightFormat q8(8, UNITARY_ROTATION, 11U);
+    m = Module::convert_weights(m, q8);
+    REQUIRE(q8.converted == matrices);
+    REQUIRE(q8.seed == 11U + matrices);
+    REQUIRE(m->parameters().size() == params - matrices);
+    const std::vector<real1_f> yq = run(m);
+    REQUIRE(error(yq, y) < 0.05);
+
+    // The same format again is not rounded again.
+    const std::string file = bytes(m);
+    WeightFormat same(8, UNITARY_ROTATION, 11U);
+    m = Module::convert_weights(m, same);
+    REQUIRE(same.converted == 0U);
+    REQUIRE(bytes(m) == file);
+
+    // Another format
+    WeightFormat h8(8, HADAMARD_ROTATION, 11U);
+    m = Module::convert_weights(m, h8);
+    REQUIRE(h8.converted == matrices);
+    REQUIRE(error(run(m), yq) < 0.05);
+
+    // Back to full precision, without any further loss, through a file
+    std::stringstream ss(file);
+    m = Module::load(ss);
+    m = Module::convert_weights(m, full);
+    REQUIRE(full.converted == matrices);
+    std::stringstream restored(bytes(m));
+    m = Module::load(restored);
+    REQUIRE(error(run(m), yq) < 1e-4);
+    REQUIRE(m->parameters().size() == params);
+
+    // Now it can be trained, and every weight takes part.
+    std::vector<std::vector<real1_f>> before;
+    for (const ParameterPtr &p : m->parameters()) {
+      before.push_back(to_vector(p));
+    }
+    m->train();
+    const SymbolTensorPtr targets = std::make_shared<SymbolTensor>(
+        std::vector<symint>(tokens.rbegin(), tokens.rend()),
+        std::vector<tcapint>{seq});
+    Tensor::backward(
+        cross_entropy_loss(m->forward(token_tensor(tokens, 0U, seq)), targets));
+    sgd_step(m->parameters(), R(0.5));
+    m->eval();
+    const std::vector<ParameterPtr> after = m->parameters();
+    for (size_t i = 0U; i < after.size(); ++i) {
+      REQUIRE(to_vector(after[i]) != before[i]);
+    }
+
+    // The tuned model can be quantized, too.
+    const std::vector<real1_f> yt = run(m);
+    WeightFormat again(8, UNITARY_ROTATION, 12U);
+    m = Module::convert_weights(m, again);
+    REQUIRE(again.converted == matrices);
+    REQUIRE(error(run(m), yt) < 0.05);
+  }
+
+  // A layer on its own, with more than one block, and a remainder
+  const ModulePtr l =
+      std::make_shared<Linear>(100U, 9U, true, true, DType::REAL, TEST_DTAG);
+  for (const int bits : {4, 8}) {
+    WeightFormat f(bits), full(0);
+    const ModulePtr q = Module::convert_weights(l, f);
+    REQUIRE(q->mtype == QUANTIZED_LINEAR_T);
+    REQUIRE(l->mtype == LINEAR_T);
+    const ModulePtr d = Module::convert_weights(q, full);
+    REQUIRE(d->mtype == LINEAR_T);
+    d->eval();
+    std::vector<real1> xv(300U);
+    for (size_t i = 0U; i < xv.size(); ++i) {
+      xv[i] = R(((i * 37U) % 101U) / 50.0 - 1.0);
+    }
+    const TensorPtr x = std::make_shared<Tensor>(
+        xv, std::vector<tcapint>{1U, 3U, 100U}, false, TEST_DTAG);
+    REQUIRE(error(to_vector(d->forward(x)), to_vector(q->forward(x))) < 1e-4);
+  }
+
+  REQUIRE_THROWS(WeightFormat(5));
+  REQUIRE_THROWS(WeightFormat(8, (RotationType)4));
+}
+
+TEST_CASE("test_convert_weights_recurrent") {
+  for (const bool is_lstm : {false, true}) {
+    ModulePtr m;
+    if (is_lstm) {
+      m = std::make_shared<LSTM>(6U, 5U, TEST_DTAG);
+    } else {
+      m = std::make_shared<GRU>(6U, 5U, TEST_DTAG);
+    }
+    std::vector<std::vector<real1_f>> before;
+    for (const ParameterPtr &p : m->parameters()) {
+      before.push_back(to_vector(p));
+    }
+    WeightFormat q8(8), full(0);
+    m = Module::convert_weights(m, q8);
+    REQUIRE(q8.converted == 2U);
+    REQUIRE(m->parameters().size() == 2U);
+    m = Module::convert_weights(m, full);
+    REQUIRE(full.converted == 2U);
+    const std::vector<ParameterPtr> after = m->parameters();
+    REQUIRE(after.size() == before.size());
+    for (size_t i = 0U; i < after.size(); ++i) {
+      const std::vector<real1_f> v = to_vector(after[i]);
+      REQUIRE(v.size() == before[i].size());
+      for (size_t j = 0U; j < v.size(); ++j) {
+        REQUIRE(std::abs(v[j] - before[i][j]) < 0.02f);
+      }
+    }
   }
 }

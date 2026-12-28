@@ -102,6 +102,12 @@ struct QwenDecoderLayer : public Module {
     self_attn->set_kv_rotation(t, seed);
   }
 
+  void convert_weights(WeightFormat &f) override {
+    self_attn->convert_weights(f);
+    mlp->convert_weights(f);
+    _register_params();
+  }
+
   void reset_cache() override { self_attn->reset_cache(); }
 
   tcapint get_kv_cache_len() const override {

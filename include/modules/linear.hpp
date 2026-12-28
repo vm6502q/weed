@@ -40,4 +40,11 @@ struct Linear : public Module {
   void save(std::ostream &) const override;
 };
 typedef std::shared_ptr<Linear> LinearPtr;
+
+/**
+ * Convert the weights of a layer that is held by a containing module
+ */
+inline void convert_linear(LinearPtr &l, WeightFormat &f) {
+  l = std::static_pointer_cast<Linear>(Module::convert_weights(l, f));
+}
 } // namespace Weed

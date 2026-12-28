@@ -70,4 +70,12 @@ MICROSOFT_QUANTUM_DECL void set_max_kv_seq_len(_In_ uintw mid, _In_ uintw m);
  */
 MICROSOFT_QUANTUM_DECL void set_kv_rotation(_In_ uintw mid, _In_ uintw type,
                                             _In_ uintw seed);
+/**
+ * Convert the weights of every linear layer, in place: to 4 or 8 bits, or (with
+ * 0 for "bits") back to full precision, as training needs. "type" and "seed"
+ * randomize the weights before they are quantized (see set_kv_rotation()).
+ * Returns the count of matrices that changed.
+ */
+MICROSOFT_QUANTUM_DECL uintw convert_weights(_In_ uintw mid, _In_ uintw bits,
+                                             _In_ uintw type, _In_ uintw seed);
 }

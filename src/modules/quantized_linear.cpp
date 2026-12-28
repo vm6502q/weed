@@ -95,6 +95,34 @@ void QuantizedLinear::init() {
 #endif
 }
 
+// Split the columns of the matrix between threads, if "work" (in elements) is
+// enough for it. (ParallelFor splits work by the count of items, and columns
+// are large items.)
+void QuantizedLinear::for_columns(
+    const size_t &work,
+    const std::function<void(const tcapint, const tcapint)> &run) const {
+#if WEED_ENABLE_PTHREAD
+  const tcapint MIN_WORK = 1U << 19U;
+  const tcapint threads =
+      std::min((tcapint)pfControl.GetNumCores(), (tcapint)work / MIN_WORK);
+  if (threads > 1U) {
+    const tcapint stride = (out_features + threads - 1U) / threads;
+    std::vector<std::future<void>> futures;
+    for (tcapint n = stride; n < out_features; n += stride) {
+      futures.push_back(std::async(std::launch::async, run, n,
+                                   std::min(n + stride, out_features)));
+    }
+    run(0U, stride);
+    for (std::future<void> &f : futures) {
+      f.get();
+    }
+
+    return;
+  }
+#endif
+  run(0U, out_features);
+}
+
 QuantizedLinear::QuantizedLinear(const Linear &l, const int &bits_,
                                  const uint64_t &seed_, const RotationType &t) {
   mtype = QUANTIZED_LINEAR_T;
@@ -115,42 +143,115 @@ QuantizedLinear::QuantizedLinear(const Linear &l, const int &bits_,
   const int half = 1 << (bits - 1);
   scales.assign(blocks * out_features, ZERO_R1);
   codes.assign(column_bytes() * out_features, 0);
-  std::vector<real1> v(blocks * BLOCK);
-  for (tcapint n = 0U; n < out_features; ++n) {
-    std::fill(v.begin(), v.end(), ZERO_R1);
-    for (tcapint k = 0U; k < in_features; ++k) {
-      v[k] = ws[w->offset + k * w->stride[0U] + n * w->stride[1U]];
-    }
-    rotation.apply(v.data(), v.size());
-    for (tcapint b = 0U; b < blocks; ++b) {
-      const real1 *vb = v.data() + b * BLOCK;
-      real1_f sqr = ZERO_R1_F;
-      for (tcapint j = 0U; j < BLOCK; ++j) {
-        sqr += (real1_f)vb[j] * (real1_f)vb[j];
+  const auto run = [&](const tcapint begin, const tcapint end) {
+    std::vector<real1> v(blocks * BLOCK);
+    for (tcapint n = begin; n < end; ++n) {
+      std::fill(v.begin(), v.end(), ZERO_R1);
+      for (tcapint k = 0U; k < in_features; ++k) {
+        v[k] = ws[w->offset + k * w->stride[0U] + n * w->stride[1U]];
       }
-      const real1_f step = grid * std::sqrt(sqr / BLOCK);
-      if (!(step > ZERO_R1_F)) {
-        continue;
-      }
-      real1_f dot = ZERO_R1_F;
-      real1_f norm = ZERO_R1_F;
-      for (tcapint j = 0U; j < BLOCK; ++j) {
-        const int q = std::max(
-            -half, std::min(half - 1, (int)std::floor((real1_f)vb[j] / step)));
-        dot += (q + 0.5f) * (real1_f)vb[j];
-        norm += (q + 0.5f) * (q + 0.5f);
-        const size_t e = b * BLOCK + j;
-        int8_t *c = codes.data() + n * column_bytes();
-        if (bits == 8) {
-          c[e] = (int8_t)q;
-        } else {
-          c[e >> 1U] |= (int8_t)((q & 15) << ((e & 1U) << 2U));
+      rotation.apply(v.data(), v.size());
+      for (tcapint b = 0U; b < blocks; ++b) {
+        const real1 *vb = v.data() + b * BLOCK;
+        real1_f sqr = ZERO_R1_F;
+        for (tcapint j = 0U; j < BLOCK; ++j) {
+          sqr += (real1_f)vb[j] * (real1_f)vb[j];
         }
+        const real1_f step = grid * std::sqrt(sqr / BLOCK);
+        if (!(step > ZERO_R1_F)) {
+          continue;
+        }
+        real1_f dot = ZERO_R1_F;
+        real1_f norm = ZERO_R1_F;
+        for (tcapint j = 0U; j < BLOCK; ++j) {
+          const int q =
+              std::max(-half, std::min(half - 1,
+                                       (int)std::floor((real1_f)vb[j] / step)));
+          dot += (q + 0.5f) * (real1_f)vb[j];
+          norm += (q + 0.5f) * (q + 0.5f);
+          const size_t e = b * BLOCK + j;
+          int8_t *c = codes.data() + n * column_bytes();
+          if (bits == 8) {
+            c[e] = (int8_t)q;
+          } else {
+            c[e >> 1U] |= (int8_t)((q & 15) << ((e & 1U) << 2U));
+          }
+        }
+        // The least-squares scale, given the codes
+        scales[b + n * blocks] = (real1)(dot / norm);
       }
-      // The least-squares scale, given the codes
-      scales[b + n * blocks] = (real1)(dot / norm);
     }
+  };
+  for_columns(blocks * BLOCK * out_features, run);
+}
+
+LinearPtr QuantizedLinear::dequantize() const {
+  const std::vector<tcapint> shape{in_features, out_features};
+  const std::vector<tcapint> stride{1U, in_features};
+  const size_t bytes = column_bytes();
+  const size_t width = blocks * BLOCK;
+  CpuRealStoragePtr s =
+      std::make_shared<CpuRealStorage>(in_features * out_features);
+  real1 *w = s->data.get();
+  for_columns(
+      width * out_features, [&](const tcapint begin, const tcapint end) {
+        std::vector<int8_t> unpacked((bits == 4) ? width : 0U);
+        std::vector<real1> v(width);
+        for (tcapint n = begin; n < end; ++n) {
+          const int8_t *c = codes.data() + n * bytes;
+          if (bits == 4) {
+            unpack_nibbles(c, bytes, unpacked.data());
+            c = unpacked.data();
+          }
+          for (size_t j = 0U; j < width; ++j) {
+            v[j] = ((real1)c[j] + (real1)0.5f) * scales[j / BLOCK + n * blocks];
+          }
+          rotation.apply_inverse(v.data(), width);
+          // (Inputs are padded with zeros, so the padding never has any
+          // effect.)
+          std::copy(v.begin(), v.begin() + in_features, w + n * in_features);
+        }
+      });
+
+  LinearPtr l = std::make_shared<Linear>();
+  l->in_features = in_features;
+  l->out_features = out_features;
+  l->weight = std::make_shared<Parameter>(shape, stride, true, DType::REAL,
+                                          DeviceTag::CPU);
+  l->weight->storage = s;
+  l->bias = bias;
+
+  return l;
+}
+
+ModulePtr Module::convert_weights(const ModulePtr &m, WeightFormat &f) {
+  LinearPtr l;
+  if (m->mtype == QUANTIZED_LINEAR_T) {
+    const QuantizedLinear &q = *static_cast<QuantizedLinear *>(m.get());
+    if ((q.bits == f.bits) && (q.rotation_type == f.rotation_type) &&
+        (q.seed == f.seed)) {
+      // (This would only add rounding error.)
+      ++(f.seed);
+      return m;
+    }
+    l = q.dequantize();
+  } else if (m->mtype == LINEAR_T) {
+    l = std::static_pointer_cast<Linear>(m);
+    if (!f.bits || (l->weight->storage->dtype != DType::REAL)) {
+      return m;
+    }
+  } else {
+    m->convert_weights(f);
+    return m;
   }
+
+  ++(f.converted);
+  if (!f.bits) {
+    return l;
+  }
+
+  return std::make_shared<QuantizedLinear>(*l, f.bits, (f.seed)++,
+                                           f.rotation_type);
 }
 
 void QuantizedLinear::cpu_matmul(const std::vector<real1> &x,
@@ -171,29 +272,7 @@ void QuantizedLinear::cpu_matmul(const std::vector<real1> &x,
     }
   };
 
-#if WEED_ENABLE_PTHREAD
-  // (ParallelFor splits work by the count of items, and columns are large
-  // items.)
-  const tcapint MIN_WORK = 1U << 19U;
-  const tcapint threads =
-      std::min((tcapint)pfControl.GetNumCores(),
-               (tcapint)(rows * width * out_features) / MIN_WORK);
-  if (threads > 1U) {
-    const tcapint stride = (out_features + threads - 1U) / threads;
-    std::vector<std::future<void>> futures;
-    for (tcapint n = stride; n < out_features; n += stride) {
-      futures.push_back(std::async(std::launch::async, run, n,
-                                   std::min(n + stride, out_features)));
-    }
-    run(0U, stride);
-    for (std::future<void> &f : futures) {
-      f.get();
-    }
-
-    return;
-  }
-#endif
-  run(0U, out_features);
+  for_columns(rows * width * out_features, run);
 }
 
 #if ENABLE_GPU
@@ -266,8 +345,8 @@ void QuantizedLinear::migrate_gpu() {
 
 TensorPtr QuantizedLinear::forward(const TensorPtr x) {
   if (x->requires_grad) {
-    throw std::domain_error("QuantizedLinear is only for inference! (Train the "
-                            "original model, and then quantize it.)");
+    throw std::domain_error("QuantizedLinear is only for inference! (Convert "
+                            "the weights to full precision, to train them.)");
   }
   if (x->storage->dtype != DType::REAL) {
     throw std::invalid_argument("QuantizedLinear is only for real inputs!");

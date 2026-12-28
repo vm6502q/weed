@@ -20,6 +20,8 @@
 #include "devices/gpu_device.hpp"
 #endif
 
+#include <functional>
+
 namespace Weed {
 /**
  * A Linear layer with its weight matrix compressed to 4 or 8 bits per element,
@@ -61,6 +63,14 @@ struct QuantizedLinear : public Linear {
     return bias ? std::vector<ParameterPtr>{bias} : std::vector<ParameterPtr>();
   }
 
+  /**
+   * Restore a layer with full-precision weights, for training
+   *
+   * It has the same outputs as this one, up to float rounding: whatever was
+   * rounded away in quantization stays lost.
+   */
+  LinearPtr dequantize() const;
+
   void migrate_cpu() override;
   void migrate_gpu() override;
 
@@ -74,6 +84,9 @@ struct QuantizedLinear : public Linear {
 
 private:
   void init();
+  void for_columns(
+      const size_t &work,
+      const std::function<void(const tcapint, const tcapint)> &run) const;
   void cpu_matmul(const std::vector<real1> &x, const tcapint &rows,
                   std::vector<real1> &y) const;
 #if ENABLE_GPU

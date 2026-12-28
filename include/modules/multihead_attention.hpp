@@ -236,6 +236,14 @@ struct MultiHeadAttention : public Module {
     kv_rotation_seed = seed;
   }
 
+  void convert_weights(WeightFormat &f) override {
+    convert_linear(W_q, f);
+    convert_linear(W_k, f);
+    convert_linear(W_v, f);
+    convert_linear(W_o, f);
+    _register_params();
+  }
+
   tcapint get_kv_cache_len() const override {
     return is_caching() ? cache_len : 0U;
   }

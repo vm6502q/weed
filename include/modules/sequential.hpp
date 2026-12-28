@@ -64,6 +64,15 @@ struct Sequential : public Module {
     }
   }
 
+  void convert_weights(WeightFormat &f) override {
+    param_vector.clear();
+    for (ModulePtr &m : layers) {
+      m = Module::convert_weights(m, f);
+      const std::vector<ParameterPtr> p = m->parameters();
+      param_vector.insert(param_vector.end(), p.begin(), p.end());
+    }
+  }
+
   void reset_cache() override {
     seq_offset = 0U;
     for (const ModulePtr &m : layers) {
