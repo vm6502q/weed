@@ -254,9 +254,32 @@ ModulePtr Module::convert_weights(const ModulePtr &m, WeightFormat &f) {
                                            f.rotation_type);
 }
 
+std::vector<real1> QuantizedLinear::rotate_input(const real1 *x,
+                                                 const tcapint &rows) const {
+  const size_t width = blocks * BLOCK;
+  std::vector<real1> in(rows * width);
+  for (tcapint k = 0U; k < in_features; ++k) {
+    for (tcapint m = 0U; m < rows; ++m) {
+      in[k + m * width] = x[m + k * rows];
+    }
+  }
+  rotation.apply(in.data(), in.size());
+
+  return in;
+}
+
+std::vector<real1>
+QuantizedLinear::forward_on_thread(const std::vector<real1> &x,
+                                   const tcapint &rows) const {
+  std::vector<real1> y(rows * out_features);
+  cpu_matmul(rotate_input(x.data(), rows), rows, y, false);
+
+  return y;
+}
+
 void QuantizedLinear::cpu_matmul(const std::vector<real1> &x,
-                                 const tcapint &rows,
-                                 std::vector<real1> &y) const {
+                                 const tcapint &rows, std::vector<real1> &y,
+                                 const bool &is_parallel) const {
   const size_t width = blocks * BLOCK;
 
   auto run = [&](const tcapint begin, const tcapint end) {
@@ -272,7 +295,11 @@ void QuantizedLinear::cpu_matmul(const std::vector<real1> &x,
     }
   };
 
-  for_columns(rows * width * out_features, run);
+  if (is_parallel) {
+    for_columns(rows * width * out_features, run);
+  } else {
+    run(0U, out_features);
+  }
 }
 
 #if ENABLE_GPU
@@ -286,6 +313,26 @@ bool QuantizedLinear::load_gpu() {
 
   try {
     dev = OCLEngine::Instance().GetWeedDevice(-1);
+    // Leave some memory for everything else. (Many drivers don't refuse to go
+    // over the limit: they fail later, or move memory back and forth, which is
+    // far slower than the CPU.)
+    const size_t bytes = codes.size() + sizeof(real1) * scales.size();
+    const size_t limit = dev->device_context->GetGlobalAllocLimit();
+    if ((OCLEngine::Instance().GetActiveAllocSize(-1) + bytes) >
+        (limit - limit / 12U)) {
+      static bool is_reported = false;
+      if (!is_reported) {
+        is_reported = true;
+        std::cout << "The GPU is full, so the rest of the quantized matrices "
+                     "stay on the CPU."
+                  << std::endl;
+      }
+      is_gpu_allowed = false;
+      return false;
+    }
+    dev->AddAlloc(bytes);
+    reservation = std::shared_ptr<GpuDevice>(
+        dev.get(), [d = dev, bytes](GpuDevice *) { d->SubtractAlloc(bytes); });
     // On the GPU, neighboring columns are processed together, so interleave
     // them: [out_features, 32-bit words] and [out_features, blocks].
     const size_t words = column_bytes() >> 2U;
@@ -335,6 +382,7 @@ void QuantizedLinear::migrate_cpu() {
   code_buffer = nullptr;
   scale_buffer = nullptr;
   arg_buffer = nullptr;
+  reservation = nullptr;
 #endif
 }
 void QuantizedLinear::migrate_gpu() {
@@ -357,16 +405,10 @@ TensorPtr QuantizedLinear::forward(const TensorPtr x) {
 
   // Collect the rows, padded to whole blocks, and rotate them.
   const TensorPtr xc = Tensor::contiguous(x)->cast(DeviceTag::CPU);
-  const RealStorage &xs = *static_cast<RealStorage *>(xc->storage.get());
+  const CpuRealStorage &xs = *static_cast<CpuRealStorage *>(xc->storage.get());
   const tcapint rows = x->get_broadcast_size() / in_features;
-  const size_t width = blocks * BLOCK;
-  std::vector<real1> in(rows * width);
-  for (tcapint k = 0U; k < in_features; ++k) {
-    for (tcapint m = 0U; m < rows; ++m) {
-      in[k + m * width] = xs[xc->offset + m + k * rows];
-    }
-  }
-  rotation.apply(in.data(), in.size());
+  const std::vector<real1> in =
+      rotate_input(&(xs.data.get()[xc->offset]), rows);
 
   std::vector<real1> out(rows * out_features);
 #if ENABLE_GPU

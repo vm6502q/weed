@@ -26,7 +26,7 @@ struct QwenDecoderLayer : public Module {
   tcapint num_heads;
   tcapint num_kv_heads;
   MultiHeadAttentionPtr self_attn;
-  SwiGLUPtr mlp;
+  ModulePtr mlp; // SwiGLU, or MixtureOfExperts
   RMSNormPtr input_layernorm;
   RMSNormPtr post_attention_layernorm;
 

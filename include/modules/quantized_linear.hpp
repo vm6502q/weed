@@ -71,10 +71,28 @@ struct QuantizedLinear : public Linear {
    */
   LinearPtr dequantize() const;
 
+  /**
+   * Never use a GPU for this layer
+   */
+  void keep_on_cpu() {
+#if ENABLE_GPU
+    is_gpu_allowed = false;
+#endif
+    migrate_cpu();
+  }
+
   void migrate_cpu() override;
   void migrate_gpu() override;
 
   TensorPtr forward(const TensorPtr x) override;
+  /**
+   * The product with the matrix (without the bias), on the CPU and in this
+   * thread alone, so that several threads can each work on a different layer
+   *
+   * x is column-major, [rows, in_features], and so is the result.
+   */
+  std::vector<real1> forward_on_thread(const std::vector<real1> &x,
+                                       const tcapint &rows) const;
 
   void save(std::ostream &) const override;
   /**
@@ -87,14 +105,18 @@ private:
   void for_columns(
       const size_t &work,
       const std::function<void(const tcapint, const tcapint)> &run) const;
+  // Pad column-major input to whole blocks, make it row-major, and rotate it
+  std::vector<real1> rotate_input(const real1 *x, const tcapint &rows) const;
   void cpu_matmul(const std::vector<real1> &x, const tcapint &rows,
-                  std::vector<real1> &y) const;
+                  std::vector<real1> &y, const bool &is_parallel = true) const;
 #if ENABLE_GPU
   // Set once the matrix is on the GPU
   GpuDevicePtr dev;
   BufferPtr code_buffer;
   BufferPtr scale_buffer;
   BufferPtr arg_buffer;
+  // Gives its share of GPU memory back when it is released
+  std::shared_ptr<GpuDevice> reservation;
   bool is_gpu_allowed = true;
 
   bool load_gpu();

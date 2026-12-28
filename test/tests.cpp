@@ -26,6 +26,7 @@
 #include "modules/learned_positional_encoding.hpp"
 #include "modules/linear.hpp"
 #include "modules/lstm.hpp"
+#include "modules/mixture_of_experts.hpp"
 #include "modules/positional_encoding.hpp"
 #include "modules/quantized_linear.hpp"
 #include "modules/qwen_decoder_layer.hpp"
@@ -2413,4 +2414,56 @@ TEST_CASE("test_convert_weights_recurrent") {
       }
     }
   }
+}
+
+TEST_CASE("test_mixture_of_experts") {
+  const tcapint d = 6U, count = 5U, k = 2U, rows = 7U;
+  MixtureOfExperts m(d, 8U, count, k);
+  m.eval();
+  std::vector<real1> xv(rows * d);
+  for (size_t i = 0U; i < xv.size(); ++i) {
+    xv[i] = R(((i * 37U) % 101U) / 25.0 - 2.0);
+  }
+  const TensorPtr x = std::make_shared<Tensor>(
+      xv, std::vector<tcapint>{1U, rows, d}, false, TEST_DTAG);
+  const TensorPtr yt = m.forward(x);
+  REQUIRE(yt->shape == x->shape);
+  const std::vector<real1_f> y = to_vector(yt);
+
+  // Against every expert's output for every row
+  const std::vector<real1_f> l = to_vector(m.router->forward(x));
+  std::vector<std::vector<real1_f>> ey;
+  for (const SwiGLUPtr &e : m.experts) {
+    ey.push_back(to_vector(e->forward(x)));
+  }
+  for (tcapint r = 0U; r < rows; ++r) {
+    std::vector<std::pair<real1_f, tcapint>> best;
+    for (tcapint e = 0U; e < count; ++e) {
+      best.emplace_back(-l[r + e * rows], e);
+    }
+    std::sort(best.begin(), best.end());
+    const double a = std::exp(-best[0U].first), b = std::exp(-best[1U].first);
+    for (tcapint j = 0U; j < d; ++j) {
+      const double expected = (a * ey[best[0U].second][r + j * rows] +
+                               b * ey[best[1U].second][r + j * rows]) /
+                              (a + b);
+      REQUIRE(std::abs(y[r + j * rows] - expected) < 1e-4);
+    }
+  }
+
+  // Through a file, and quantized (except for the router)
+  std::stringstream ss;
+  m.save(ss);
+  const ModulePtr n = Module::load(ss);
+  n->eval();
+  REQUIRE(to_vector(n->forward(x)) == y);
+  WeightFormat f(8, UNITARY_ROTATION, 3U);
+  n->convert_weights(f);
+  REQUIRE(f.converted == (3U * count));
+  const std::vector<real1_f> q = to_vector(n->forward(x));
+  for (size_t i = 0U; i < y.size(); ++i) {
+    REQUIRE(std::abs(q[i] - y[i]) < 0.1);
+  }
+
+  REQUIRE_THROWS(MixtureOfExperts(d, 8U, count, count + 1U));
 }

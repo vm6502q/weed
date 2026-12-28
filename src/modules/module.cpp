@@ -28,6 +28,7 @@
 #include "modules/migrate_cpu.hpp"
 #include "modules/migrate_gpu.hpp"
 #include "modules/min.hpp"
+#include "modules/mixture_of_experts.hpp"
 #include "modules/multihead_attention.hpp"
 #include "modules/positional_encoding.hpp"
 #include "modules/quantized_linear.hpp"
@@ -109,6 +110,21 @@ ModulePtr Module::load(std::istream &is) {
     s->_register_params();
 
     return s;
+  }
+  case ModuleType::MIXTURE_OF_EXPERTS_T: {
+    MixtureOfExpertsPtr m = std::make_shared<MixtureOfExperts>();
+    tcapint count;
+    Serializer::read_tcapint(is, m->hidden_size);
+    Serializer::read_tcapint(is, m->top_k);
+    Serializer::read_bool(is, m->is_normalized);
+    Serializer::read_tcapint(is, count);
+    m->router = std::dynamic_pointer_cast<Linear>(Module::load(is));
+    for (tcapint i = 0U; i < count; ++i) {
+      m->experts.push_back(std::dynamic_pointer_cast<SwiGLU>(Module::load(is)));
+    }
+    m->_register();
+
+    return m;
   }
   case ModuleType::DROPOUT_T: {
     DropoutPtr d = std::make_shared<Dropout>();
@@ -307,7 +323,7 @@ ModulePtr Module::load(std::istream &is) {
     Serializer::read_tcapint(is, q->num_kv_heads);
     q->self_attn =
         std::dynamic_pointer_cast<MultiHeadAttention>(Module::load(is));
-    q->mlp = std::dynamic_pointer_cast<SwiGLU>(Module::load(is));
+    q->mlp = Module::load(is);
     q->input_layernorm = std::dynamic_pointer_cast<RMSNorm>(Module::load(is));
     q->post_attention_layernorm =
         std::dynamic_pointer_cast<RMSNorm>(Module::load(is));
