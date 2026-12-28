@@ -12,6 +12,7 @@
 #pragma once
 
 #include "modules/linear.hpp"
+#include "ops/dense.hpp"
 
 namespace Weed {
 /**
@@ -78,8 +79,23 @@ struct SwiGLU : public Module {
   }
 
   TensorPtr forward(const TensorPtr x) override {
-    TensorPtr gate = gate_proj->forward(x);
-    TensorPtr up = up_proj->forward(x);
+    const std::vector<TensorPtr> h =
+        Linear::forward_many(x, {gate_proj, up_proj});
+    const TensorPtr gate = h[0U];
+    const TensorPtr up = h[1U];
+    const real1 *g = dense_data(gate);
+    const real1 *u = dense_data(up);
+    if (g && u) {
+      std::vector<real1> a(up->get_broadcast_size());
+      for (size_t i = 0U; i < a.size(); ++i) {
+        a[i] = g[i] * u[i];
+      }
+      dense_gate(a.data(), g, a.size());
+
+      return down_proj->forward(
+          std::make_shared<Tensor>(a, up->shape, false, DeviceTag::CPU));
+    }
+
     // SiLU(gate) * up
     TensorPtr activated = gate * Tensor::sigmoid(gate) * up;
     return down_proj->forward(activated);

@@ -13,6 +13,7 @@
 #include "common/serializer.hpp"
 #include "modules/migrate_cpu.hpp"
 #include "modules/migrate_gpu.hpp"
+#include "ops/dense.hpp"
 #include "storage/all_storage.hpp"
 
 #include <random>
@@ -106,7 +107,6 @@ std::vector<real1> Linear::forward_small(const real1 *x,
                             "precision!");
   }
 
-  constexpr tcapint LANES = 16U;
   const TensorPtr wt = weight->cast(DeviceTag::CPU);
   const TensorPtr wc = Tensor::contiguous(wt);
   const real1 *w =
@@ -119,20 +119,8 @@ std::vector<real1> Linear::forward_small(const real1 *x,
       row[k] = x[m + k * rows];
     }
     for (tcapint e = 0U; e < out_features; ++e) {
-      const real1 *we = w + e * in_features;
-      real1 acc[LANES] = {};
-      tcapint k = 0U;
-      for (; (k + LANES) <= in_features; k += LANES) {
-        for (tcapint l = 0U; l < LANES; ++l) {
-          acc[l] += we[k + l] * row[k + l];
-        }
-      }
-      for (; k < in_features; ++k) {
-        acc[0U] += we[k] * row[k];
-      }
-      for (tcapint l = 0U; l < LANES; ++l) {
-        out[e + m * out_features] += acc[l];
-      }
+      out[e + m * out_features] =
+          dense_dot(w + e * in_features, row.data(), in_features);
     }
   }
 

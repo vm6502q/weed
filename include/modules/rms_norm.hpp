@@ -13,6 +13,7 @@
 
 #include "common/serializer.hpp"
 #include "modules/module.hpp"
+#include "ops/dense.hpp"
 
 namespace Weed {
 /**
@@ -31,7 +32,34 @@ struct RMSNorm : public Module {
     weight->storage->FillOnes();
   }
   std::vector<ParameterPtr> parameters() override { return {weight}; }
+  /**
+   * Copy the weight to general heap
+   *
+   * (Tensor arithmetic can leave the shape of the parameter broadcast, so this
+   * goes by its storage.)
+   */
+  std::vector<real1> get_weight() const {
+    const TensorPtr w = std::make_shared<Tensor>(*weight);
+    w->shape = {hidden_size};
+    w->stride = {1U};
+
+    return to_heap(w);
+  }
   TensorPtr forward(const TensorPtr x) override {
+    const symint last = (symint)(x->shape.size()) - 1;
+    if (((axis == -1) || (axis == last)) && !(weight->requires_grad) &&
+        (x->shape.back() == hidden_size)) {
+      const real1 *data = dense_data(x);
+      if (data) {
+        const std::vector<real1> w = get_weight();
+        std::vector<real1> out(x->get_broadcast_size());
+        dense_rms_norm(data, w.data(), out.size() / hidden_size, hidden_size,
+                       FP_NORM_EPSILON_F, out.data());
+
+        return std::make_shared<Tensor>(out, x->shape, false, DeviceTag::CPU);
+      }
+    }
+
     return (x / ((Tensor::mean(x * x, axis) + real1_f(FP_NORM_EPSILON)) ^
                  real1_f(0.5f))) *
            weight;

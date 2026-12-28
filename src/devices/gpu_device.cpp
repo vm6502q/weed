@@ -313,45 +313,69 @@ void GpuDevice::RequestKernel(const OCLAPI &api_call, const tcapint *vciArgs,
 }
 
 void GpuDevice::CallAndRead(const OCLAPI &api_call,
-                            const std::vector<BufferPtr> &args, const void *in,
-                            const size_t &in_bytes, void *out,
-                            const size_t &out_bytes, const size_t &nwi,
-                            const size_t &nwi2) {
-  clFinish();
-
-  if (call_in_bytes < in_bytes) {
-    call_in = MakeBuffer(CL_MEM_READ_ONLY, in_bytes);
-    call_in_bytes = in_bytes;
-  }
-  if (call_out_bytes < out_bytes) {
-    call_out = MakeBuffer(CL_MEM_READ_WRITE, out_bytes);
-    call_out_bytes = out_bytes;
+                            const std::vector<Call> &calls) {
+  // (Nothing here depends on the callback queue, but let it finish, rather than
+  // compete with it.)
+  if (!wait_queue_items.empty()) {
+    clFinish();
   }
 
-  OCLDeviceCall ocl = device_context->Reserve(api_call);
-  cl_uint i = 0U;
-  for (; i < args.size(); ++i) {
-    ocl.call.setArg(i, *args[i]);
+  if (call_buffers.size() < calls.size()) {
+    call_buffers.resize(calls.size());
   }
-  ocl.call.setArg(i, *call_in);
-  ocl.call.setArg(i + 1U, *call_out);
+  for (size_t c = 0U; c < calls.size(); ++c) {
+    CallBuffers &b = call_buffers[c];
+    if (b.in_bytes < calls[c].in_bytes) {
+      b.in = MakeBuffer(CL_MEM_READ_ONLY, calls[c].in_bytes);
+      b.in_bytes = calls[c].in_bytes;
+    }
+    if (b.out_bytes < calls[c].out_bytes) {
+      b.out = MakeBuffer(CL_MEM_READ_WRITE, calls[c].out_bytes);
+      b.out_bytes = calls[c].out_bytes;
+    }
+  }
 
-  // (The queue may be out-of-order, so the order is given by events.)
-  EventVec written(1U);
-  tryOcl("Failed to write kernel input", [&] {
-    return queue.enqueueWriteBuffer(*call_in, CL_FALSE, 0U, in_bytes, in,
-                                    nullptr, &written[0U]);
-  });
-  EventVec finished(1U);
-  tryOcl("Failed to enqueue kernel", [&] {
-    return queue.enqueueNDRangeKernel(ocl.call, cl::NullRange,
-                                      cl::NDRange(nwi, nwi2), cl::NullRange,
-                                      &written, &finished[0U]);
-  });
-  tryOcl("Failed to read kernel output", [&] {
-    return queue.enqueueReadBuffer(*call_out, CL_TRUE, 0U, out_bytes, out,
-                                   &finished);
-  });
+  EventVec read(calls.size());
+  try {
+    OCLDeviceCall ocl = device_context->Reserve(api_call);
+    for (size_t c = 0U; c < calls.size(); ++c) {
+      const Call &call = calls[c];
+      const CallBuffers &b = call_buffers[c];
+      cl_uint i = 0U;
+      for (; i < call.args.size(); ++i) {
+        ocl.call.setArg(i, *call.args[i]);
+      }
+      ocl.call.setArg(i, *b.in);
+      ocl.call.setArg(i + 1U, *b.out);
+
+      // (The queue may be out-of-order, so the order is given by events.)
+      EventVec written(1U);
+      tryOcl("Failed to write kernel input", [&] {
+        return queue.enqueueWriteBuffer(*b.in, CL_FALSE, 0U, call.in_bytes,
+                                        call.in, nullptr, &written[0U]);
+      });
+      EventVec finished(1U);
+      tryOcl("Failed to enqueue kernel", [&] {
+        return queue.enqueueNDRangeKernel(
+            ocl.call, cl::NullRange, cl::NDRange(call.nwi, call.nwi2),
+            cl::NullRange, &written, &finished[0U]);
+      });
+      tryOcl("Failed to read kernel output", [&] {
+        return queue.enqueueReadBuffer(*b.out, CL_FALSE, 0U, call.out_bytes,
+                                       call.out, &finished, &read[c]);
+      });
+      if ((c + 1U) < calls.size()) {
+        // Let the device start on this one.
+        queue.flush();
+      }
+    }
+    tryOcl("Failed to wait for kernel output",
+           [&] { return cl::Event::waitForEvents(read); });
+  } catch (...) {
+    // The caller will free the memory that is still being read or written.
+    queue.finish();
+    throw;
+  }
 }
 
 void GpuDevice::ClearIntBuffer(BufferPtr buffer, const size_t &nwi) {

@@ -1624,12 +1624,12 @@ TEST_CASE("test_quantized_kv_cache_rows") {
     for (tcapint r = 0U; r < rows.size(); ++r) {
       c.write_row(r, rows[r].data());
     }
-    std::vector<real1> m(rows.size() * d);
-    c.read_columns(rows.size(), m.data());
+    std::vector<real1> m(d);
     for (tcapint r = 0U; r < rows.size(); ++r) {
+      c.read_row(r, m.data());
       real1_f err = 0;
       for (tcapint j = 0U; j < d; ++j) {
-        const real1_f e = (real1_f)(m[r + rows.size() * j] - rows[r][j]);
+        const real1_f e = (real1_f)(m[j] - rows[r][j]);
         err += e * e;
       }
       err = std::sqrt(err / d);
@@ -2467,6 +2467,80 @@ TEST_CASE("test_mixture_of_experts") {
   }
 
   REQUIRE_THROWS(MixtureOfExperts(d, 8U, count, count + 1U));
+}
+
+TEST_CASE("test_quantized_cache_attention") {
+  // The separate path for a quantized KV cache has the same outputs as general
+  // attention, with every option at once.
+  const tcapint B = 2U, T = 9U, d = 32U, heads = 4U, kv_heads = 2U, hd = 16U;
+  MultiHeadAttention m(d, heads, kv_heads, hd, TEST_DTAG,
+                       std::make_shared<RoPE>(hd, 64U, 10000.0f, 8U), 0.0f, -1,
+                       true, 8);
+  RMSNormPtr q_norm = std::make_shared<RMSNorm>(hd);
+  RMSNormPtr k_norm = std::make_shared<RMSNorm>(hd);
+  m.set_qk_norm(q_norm, k_norm);
+  m.set_output_gate(std::make_shared<Linear>(d, heads * hd, false));
+  m.eval();
+
+  std::vector<real1> xv(B * T * d);
+  for (size_t i = 0U; i < xv.size(); ++i) {
+    xv[i] = R(((i * 37U) % 101U) / 25.0 - 2.0);
+  }
+  const TensorPtr x = std::make_shared<Tensor>(
+      xv, std::vector<tcapint>{B, T, d}, false, TEST_DTAG);
+
+  m.use_kv_cache = false;
+  // (Without a cache, nothing masks later tokens but the causal mask.)
+  const std::vector<real1_f> y = to_vector(m.forward(x));
+  m.use_kv_cache = true;
+  for (const std::vector<tcapint> &parts :
+       {std::vector<tcapint>{T}, std::vector<tcapint>{4U, 1U, 1U, 3U}}) {
+    m.reset_cache();
+    tcapint begin = 0U;
+    for (const tcapint &count : parts) {
+      const TensorPtr part =
+          Tensor::contiguous(Tensor::slice(x, 1, begin, count));
+      const std::vector<real1_f> p = to_vector(m.forward(part));
+      for (tcapint j = 0U; j < d; ++j) {
+        for (tcapint t = 0U; t < count; ++t) {
+          for (tcapint b = 0U; b < B; ++b) {
+            REQUIRE(std::abs(p[b + B * (t + count * j)] -
+                             y[b + B * (begin + t + T * j)]) < 1e-4);
+          }
+        }
+      }
+      begin += count;
+    }
+    REQUIRE(m.get_kv_cache_len() == T);
+  }
+}
+
+TEST_CASE("test_linear_forward_many") {
+  const tcapint d = 70U, rows = 3U;
+  std::vector<real1> xv(rows * d);
+  for (size_t i = 0U; i < xv.size(); ++i) {
+    xv[i] = R(((i * 37U) % 101U) / 25.0 - 2.0);
+  }
+  const TensorPtr x = std::make_shared<Tensor>(
+      xv, std::vector<tcapint>{1U, rows, d}, false, TEST_DTAG);
+  // Different output sizes, bits and seeds, and one that isn't quantized
+  Linear a(d, 40U), b(d, 90U, false);
+  std::vector<LinearPtr> l{std::make_shared<QuantizedLinear>(a, 8, 1U),
+                           std::make_shared<QuantizedLinear>(b, 4, 2U),
+                           std::make_shared<QuantizedLinear>(b, 8, 3U)};
+  for (int i = 0; i < 2; ++i) {
+    for (const LinearPtr &m : l) {
+      m->eval();
+    }
+    const std::vector<TensorPtr> y = Linear::forward_many(x, l);
+    REQUIRE(y.size() == l.size());
+    for (size_t j = 0U; j < l.size(); ++j) {
+      REQUIRE(y[j]->shape ==
+              std::vector<tcapint>{1U, rows, l[j]->out_features});
+      REQUIRE(to_vector(y[j]) == to_vector(l[j]->forward(x)));
+    }
+    l.push_back(std::make_shared<Linear>(d, 20U));
+  }
 }
 
 TEST_CASE("test_gated_delta_net") {

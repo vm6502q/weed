@@ -130,13 +130,13 @@ struct QwenDecoderLayer : public Module {
     // Pre-norm + attention + residual
     TensorPtr residual = x;
     TensorPtr h = mixer()->forward(input_layernorm->forward(x));
-    h = h + residual;
+    h = dense_add(h, residual);
 
     // Pre-norm + FFN + residual
     residual = h;
     h = mlp->forward(post_attention_layernorm->forward(h));
 
-    return h + residual;
+    return dense_add(h, residual);
   }
 
   void save(std::ostream &os) const override;

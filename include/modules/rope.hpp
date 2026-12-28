@@ -42,6 +42,18 @@ struct RoPE : public Module {
     }
   }
 
+  /**
+   * The cosine and sine for each rotated pair, at one position
+   */
+  void get_angles(const tcapint &pos, real1 *c, real1 *s) const {
+    for (tcapint i = 0U; i < (rotary_dim >> 1U); ++i) {
+      const real1_f theta =
+          (real1_f)std::pow(base, -2.0f * (real1_f)i / (real1_f)rotary_dim);
+      const real1_f angle = (real1_f)pos * theta;
+      c[i] = (real1)std::cos(angle);
+      s[i] = (real1)std::sin(angle);
+    }
+  }
   TensorPtr _rotate_half(const TensorPtr x);
   TensorPtr forward(const TensorPtr x) override { return forward_at(x, 0U); }
   /**

@@ -12,9 +12,11 @@
 #include "autograd/cross_entropy_loss.hpp"
 #include "autograd/sgd.hpp"
 #include "modules/module.hpp"
+#include "storage/cpu_real_storage.hpp"
 #include "storage/cpu_storage.hpp"
 #include "tensors/symbol_tensor.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -437,6 +439,9 @@ MICROSOFT_QUANTUM_DECL void get_result(_In_ uintw mid, double *d) {
       d[j] = (double)v.real();
       d[j + 1] = (double)v.imag();
     }
+  } else if ((sp->dtype == DType::REAL) && !sp->is_sparse()) {
+    const real1 *s = static_cast<CpuRealStorage *>(sp.get())->data.get();
+    std::copy(s, s + max_lcv, d);
   } else {
     RealStorage &s = *static_cast<RealStorage *>(sp.get());
     for (size_t i = 0U; i < max_lcv; ++i) {

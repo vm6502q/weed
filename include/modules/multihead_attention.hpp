@@ -56,10 +56,6 @@ struct QuantizedKVCache {
                 const tcapint d_, const int bits_);
   void write_row(const tcapint row, const real1 *vals);
   void read_row(const tcapint row, real1 *vals) const;
-  /**
-   * Read the first "rows" rows, as a column-major matrix, [rows, d]
-   */
-  void read_columns(const tcapint rows, real1 *vals) const;
 
 private:
   void set_centers();
@@ -330,6 +326,24 @@ struct MultiHeadAttention : public Module {
   TensorPtr forward(const TensorPtr x) override;
 
   void save(std::ostream &) const override;
+
+private:
+  /**
+   * Allocate the KV cache, on first use, and check that T more tokens fit.
+   */
+  void prepare_cache(const tcapint &B, const tcapint &T);
+  /**
+   * Attention with the quantized KV cache. The arguments are the outputs of
+   * the projections. The result has shape (B, T, num_heads * head_dim).
+   */
+  TensorPtr attend_quantized(const TensorPtr &Q, const TensorPtr &K,
+                             const TensorPtr &V, const tcapint &B,
+                             const tcapint &T);
+  /**
+   * Attention without a KV cache, or with one that isn't quantized
+   */
+  TensorPtr attend(TensorPtr Q, TensorPtr K, TensorPtr V, const symint &B,
+                   const symint &T, const bool &caching);
 };
 typedef std::shared_ptr<MultiHeadAttention> MultiHeadAttentionPtr;
 } // namespace Weed

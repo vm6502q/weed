@@ -15,6 +15,8 @@
 #include "modules/quantized_linear.hpp"
 #include "common/parallel_for.hpp"
 #include "common/serializer.hpp"
+#include "common/simd_clones.hpp"
+#include "ops/dense.hpp"
 #include "storage/all_storage.hpp"
 
 #include <algorithm>
@@ -23,16 +25,6 @@
 #include <memory>
 #if WEED_ENABLE_PTHREAD
 #include <future>
-#endif
-
-// Let the compiler use wide vector instructions where the CPU has them, without
-// needing them everywhere.
-#if defined(__x86_64__) && defined(__linux__) && defined(__GLIBC__) &&         \
-    defined(__GNUC__) && !defined(__clang__) && !defined(__ANDROID__)
-#define WEED_SIMD_CLONES                                                       \
-  __attribute__((target_clones("avx512f", "arch=haswell", "default")))
-#else
-#define WEED_SIMD_CLONES
 #endif
 
 namespace Weed {
@@ -388,13 +380,6 @@ bool QuantizedLinear::load_gpu() {
   return !!code_buffer;
 }
 
-void QuantizedLinear::gpu_matmul(const std::vector<real1> &x,
-                                 const tcapint &rows, std::vector<real1> &y) {
-  dev->CallAndRead(OCLAPI::OCL_API_MATMUL_QUANTIZED,
-                   {code_buffer, scale_buffer, arg_buffer}, x.data(),
-                   sizeof(real1) * x.size(), y.data(), sizeof(real1) * y.size(),
-                   out_features, rows);
-}
 #endif
 
 void QuantizedLinear::migrate_cpu() {
@@ -413,6 +398,12 @@ void QuantizedLinear::migrate_gpu() {
 }
 
 TensorPtr QuantizedLinear::forward(const TensorPtr x) {
+  return forward_quantized(x, {this})[0U];
+}
+
+std::vector<TensorPtr>
+QuantizedLinear::forward_quantized(const TensorPtr x,
+                                   const std::vector<QuantizedLinear *> &l) {
   if (x->requires_grad) {
     throw std::domain_error("QuantizedLinear is only for inference! (Convert "
                             "the weights to full precision, to train them.)");
@@ -420,38 +411,93 @@ TensorPtr QuantizedLinear::forward(const TensorPtr x) {
   if (x->storage->dtype != DType::REAL) {
     throw std::invalid_argument("QuantizedLinear is only for real inputs!");
   }
-  if (x->shape.back() != in_features) {
-    throw std::invalid_argument("QuantizedLinear input size mismatch!");
+  for (const QuantizedLinear *q : l) {
+    if (x->shape.back() != q->in_features) {
+      throw std::invalid_argument("QuantizedLinear input size mismatch!");
+    }
   }
 
-  // Collect the rows, padded to whole blocks, and rotate them.
-  const TensorPtr xc = Tensor::contiguous(x)->cast(DeviceTag::CPU);
-  const CpuRealStorage &xs = *static_cast<CpuRealStorage *>(xc->storage.get());
-  const tcapint rows = x->get_broadcast_size() / in_features;
-  const std::vector<real1> in =
-      rotate_input(&(xs.data.get()[xc->offset]), rows);
+  TensorPtr xc;
+  const real1 *data = dense_data(x);
+  if (!data) {
+    xc = Tensor::contiguous(x)->cast(DeviceTag::CPU);
+    data = static_cast<CpuRealStorage *>(xc->storage.get())->data.get() +
+           xc->offset;
+  }
+  const tcapint rows = x->get_broadcast_size() / x->shape.back();
 
-  std::vector<real1> out(rows * out_features);
+  // Collect the rows, padded to whole blocks, and rotate them. (Every matrix
+  // has a rotation of its own.)
+  std::vector<std::vector<real1>> in(l.size());
+  std::vector<std::vector<real1>> out(l.size());
 #if ENABLE_GPU
-  if (load_gpu()) {
-    gpu_matmul(in, rows, out);
-  } else {
-    cpu_matmul(in, rows, out);
-  }
-#else
-  cpu_matmul(in, rows, out);
+  GpuDevicePtr dev;
+  std::vector<GpuDevice::Call> calls;
 #endif
-
-  std::vector<tcapint> shape = x->shape;
-  shape.back() = out_features;
-  // (The result is on the CPU already. If a later step is large enough for the
-  // GPU, it will move it.)
-  TensorPtr y = std::make_shared<Tensor>(out, shape, false, DeviceTag::CPU);
-  if (bias) {
-    y = y + bias;
+  std::vector<size_t> cpu_layers;
+  for (size_t i = 0U; i < l.size(); ++i) {
+    in[i] = l[i]->rotate_input(data, rows);
+    out[i].resize(rows * l[i]->out_features);
+#if ENABLE_GPU
+    if (l[i]->load_gpu()) {
+      dev = l[i]->dev;
+      calls.push_back(GpuDevice::Call{
+          {l[i]->code_buffer, l[i]->scale_buffer, l[i]->arg_buffer},
+          in[i].data(),
+          sizeof(real1) * in[i].size(),
+          out[i].data(),
+          sizeof(real1) * out[i].size(),
+          l[i]->out_features,
+          rows});
+      continue;
+    }
+#endif
+    cpu_layers.push_back(i);
+  }
+#if ENABLE_GPU
+  if (dev) {
+    dev->CallAndRead(OCLAPI::OCL_API_MATMUL_QUANTIZED, calls);
+  }
+#endif
+  for (const size_t &i : cpu_layers) {
+    l[i]->cpu_matmul(in[i], rows, out[i]);
   }
 
-  return y;
+  std::vector<TensorPtr> results;
+  for (size_t i = 0U; i < l.size(); ++i) {
+    std::vector<tcapint> shape = x->shape;
+    shape.back() = l[i]->out_features;
+    // (The result is on the CPU already. If a later step is large enough for
+    // the GPU, it will move it.)
+    TensorPtr y =
+        std::make_shared<Tensor>(out[i], shape, false, DeviceTag::CPU);
+    if (l[i]->bias) {
+      y = y + l[i]->bias;
+    }
+    results.push_back(y);
+  }
+
+  return results;
+}
+
+std::vector<TensorPtr> Linear::forward_many(const TensorPtr x,
+                                            const std::vector<LinearPtr> &l) {
+  std::vector<QuantizedLinear *> q;
+  for (const LinearPtr &m : l) {
+    if (m->mtype == QUANTIZED_LINEAR_T) {
+      q.push_back(static_cast<QuantizedLinear *>(m.get()));
+    }
+  }
+  if (q.size() == l.size()) {
+    return QuantizedLinear::forward_quantized(x, q);
+  }
+
+  std::vector<TensorPtr> results;
+  for (const LinearPtr &m : l) {
+    results.push_back(m->forward(x));
+  }
+
+  return results;
 }
 
 void QuantizedLinear::save(std::ostream &os) const {

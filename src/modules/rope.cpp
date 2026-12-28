@@ -80,15 +80,12 @@ TensorPtr RoPE::forward_at(const TensorPtr x, const tcapint &offset) {
   const tcapint rows = (tcapint)T;
   std::vector<real1> cos_data(rows * head_dim, ONE_R1);
   std::vector<real1> sin_data(rows * head_dim, ZERO_R1);
-  for (tcapint i = 0U; i < (rotary_dim >> 1U); ++i) {
-    const real1_f theta =
-        (real1_f)std::pow(base, -2.0f * (real1_f)i / (real1_f)rotary_dim);
-    for (tcapint t = 0U; t < rows; ++t) {
-      const real1_f angle = (real1_f)(offset + t) * theta;
-      cos_data[t + i * rows] = (real1)std::cos(angle);
-      sin_data[t + i * rows] = (real1)std::sin(angle);
-      cos_data[t + (i + half) * rows] = cos_data[t + i * rows];
-      sin_data[t + (i + half) * rows] = sin_data[t + i * rows];
+  std::vector<real1> pair_cos(half), pair_sin(half);
+  for (tcapint t = 0U; t < rows; ++t) {
+    get_angles(offset + t, pair_cos.data(), pair_sin.data());
+    for (tcapint i = 0U; i < (rotary_dim >> 1U); ++i) {
+      cos_data[t + i * rows] = cos_data[t + (i + half) * rows] = pair_cos[i];
+      sin_data[t + i * rows] = sin_data[t + (i + half) * rows] = pair_sin[i];
     }
   }
   const std::vector<tcapint> table_shape{rows, head_dim};

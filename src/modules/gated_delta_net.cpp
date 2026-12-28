@@ -12,6 +12,8 @@
 #include "modules/gated_delta_net.hpp"
 #include "common/parallel_for.hpp"
 #include "common/serializer.hpp"
+#include "common/simd_clones.hpp"
+#include "ops/dense.hpp"
 #include "storage/all_storage.hpp"
 
 #include <algorithm>
@@ -21,18 +23,6 @@
 #endif
 
 namespace Weed {
-// Copy a tensor to general heap, in contiguous, column-major order.
-static std::vector<real1> to_heap(const TensorPtr &x) {
-  const TensorPtr xc = Tensor::contiguous(x)->cast(DeviceTag::CPU);
-  const RealStorage &s = *static_cast<RealStorage *>(xc->storage.get());
-  std::vector<real1> v(x->get_broadcast_size());
-  for (size_t i = 0U; i < v.size(); ++i) {
-    v[i] = s[xc->offset + i];
-  }
-
-  return v;
-}
-
 static real1 silu(const real1 &x) { return x / (ONE_R1 + (real1)std::exp(-x)); }
 
 // Divide by the length of a vector (like the reference implementation)
@@ -44,6 +34,36 @@ static void normalize(real1 *v, const tcapint &n) {
   const real1 s = (real1)(ONE_R1_F / std::sqrt(sqr + 1e-6f));
   for (tcapint i = 0U; i < n; ++i) {
     v[i] *= s;
+  }
+}
+
+// Let the memory S, [key_dim, value_dim], fade, and read what it has for a key.
+WEED_SIMD_CLONES
+static void recall(real1 *S, const real1 *k, const real1 decay,
+                   const tcapint key_dim, const tcapint value_dim, real1 *y) {
+  for (tcapint i = 0U; i < key_dim; ++i) {
+    real1 *row = S + i * value_dim;
+    const real1 ki = k[i];
+    for (tcapint j = 0U; j < value_dim; ++j) {
+      row[j] *= decay;
+      y[j] += ki * row[j];
+    }
+  }
+}
+
+// Add a value for a key to the memory, and then read what it has for a query.
+WEED_SIMD_CLONES
+static void store(real1 *S, const real1 *k, const real1 *v, const real1 *q,
+                  const real1 q_scale, const tcapint key_dim,
+                  const tcapint value_dim, real1 *y) {
+  for (tcapint i = 0U; i < key_dim; ++i) {
+    real1 *row = S + i * value_dim;
+    const real1 ki = k[i];
+    const real1 qi = q_scale * q[i];
+    for (tcapint j = 0U; j < value_dim; ++j) {
+      row[j] += ki * v[j];
+      y[j] += qi * row[j];
+    }
   }
 }
 
@@ -155,8 +175,9 @@ TensorPtr GatedDeltaNet::forward(const TensorPtr x) {
   }
 
   // Element (b, t, j) of these is at b + B * (t + T * j).
-  const std::vector<real1> qkv = to_heap(W_qkv->forward(x));
-  const std::vector<real1> gate = to_heap(W_gate->forward(x));
+  const std::vector<TensorPtr> h = Linear::forward_many(x, {W_qkv, W_gate});
+  const std::vector<real1> qkv = to_heap(h[0U]);
+  const std::vector<real1> gate = to_heap(h[1U]);
   // (These two have element (b, t, h) at h + num_value_heads * (b + B * t).)
   const std::vector<real1> xv = to_heap(x);
   const std::vector<real1> beta = W_beta->forward_small(xv.data(), rows);
@@ -224,28 +245,13 @@ TensorPtr GatedDeltaNet::forward(const TensorPtr x) {
 
       // Decay the memory, and read what it has for this key.
       std::fill(y.begin(), y.end(), ZERO_R1);
-      for (tcapint i = 0U; i < key_dim; ++i) {
-        real1 *row = S + i * value_dim;
-        const real1 ki = kt[i];
-        for (tcapint j = 0U; j < value_dim; ++j) {
-          row[j] *= decay;
-          y[j] += ki * row[j];
-        }
-      }
+      recall(S, kt, decay, key_dim, value_dim, y.data());
       // Store the difference, and answer the query.
       for (tcapint j = 0U; j < value_dim; ++j) {
         vt[j] = lr * (vt[j] - y[j]);
         y[j] = ZERO_R1;
       }
-      for (tcapint i = 0U; i < key_dim; ++i) {
-        real1 *row = S + i * value_dim;
-        const real1 ki = kt[i];
-        const real1 qi = q_scale * qt[i];
-        for (tcapint j = 0U; j < value_dim; ++j) {
-          row[j] += ki * vt[j];
-          y[j] += qi * row[j];
-        }
-      }
+      store(S, kt, vt, qt, q_scale, key_dim, value_dim, y.data());
 
       // Norm and output gate
       real1_f sqr = ZERO_R1_F;
@@ -268,7 +274,7 @@ TensorPtr GatedDeltaNet::forward(const TensorPtr x) {
     }
   };
 #if WEED_ENABLE_PTHREAD
-  const tcapint MIN_WORK = 1U << 17U;
+  const tcapint MIN_WORK = 1U << 18U;
   const tcapint threads =
       std::min(std::min((tcapint)pfControl.GetNumCores(), jobs),
                (tcapint)(jobs * T * memory_size) / MIN_WORK);

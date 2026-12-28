@@ -48,6 +48,7 @@ add_library (weed STATIC
     src/ops/clamp.cpp
     src/ops/commuting.cpp
     src/ops/copy_broadcast.cpp
+    src/ops/dense.cpp
     src/ops/div.cpp
     src/ops/embedding.cpp
     src/ops/in_place.cpp

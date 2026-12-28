@@ -14,13 +14,20 @@
 // https://www.gnu.org/licenses/lgpl-3.0.en.html for details.
 
 #include "modules/multihead_attention.hpp"
+#include "common/parallel_for.hpp"
 #include "common/serializer.hpp"
+#include "common/simd_clones.hpp"
+#include "ops/dense.hpp"
 #include "ops/in_place.hpp"
 #include "ops/triu_fill.hpp"
 #include "storage/all_storage.hpp"
-#include "tensors/real_tensor.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#if WEED_ENABLE_PTHREAD
+#include <future>
+#endif
 
 namespace Weed {
 
@@ -123,6 +130,15 @@ void QuantizedKVCache::write_row(const tcapint row_, const real1 *vals) {
   scales[row] = (real1)(dot / sqr_code);
 }
 
+WEED_SIMD_CLONES
+static void read_bytes(const uint8_t *codes, const real1 *center,
+                       const real1 low, const real1 scale, const tcapint d,
+                       real1 *vals) {
+  for (tcapint j = 0U; j < d; ++j) {
+    vals[j] = center[j] + low + (real1)(int)codes[j] * scale;
+  }
+}
+
 void QuantizedKVCache::read_row(const tcapint row_, real1 *vals) const {
   if (row_ < exact_rows) {
     const real1 *src = exact.data() + row_ * d;
@@ -138,6 +154,13 @@ void QuantizedKVCache::read_row(const tcapint row_, real1 *vals) const {
   const symint *words = packed.data() + row * words_per_row;
   const real1 scale = scales[row];
   const real1 low = (real1)(0.5f - half_levels) * scale;
+  static const symint one = 1;
+  if ((bits == 8) && *reinterpret_cast<const uint8_t *>(&one)) {
+    // (On a little-endian CPU, this is just an array of bytes.)
+    read_bytes(reinterpret_cast<const uint8_t *>(words), center, low, scale, d,
+               vals);
+    return;
+  }
   for (tcapint j = 0U; j < d; j += vpw) {
     tcapint word = (tcapint)(*(words++));
     const tcapint end = std::min(d, j + (tcapint)vpw);
@@ -146,54 +169,6 @@ void QuantizedKVCache::read_row(const tcapint row_, real1 *vals) const {
       word >>= bits;
     }
   }
-}
-
-void QuantizedKVCache::read_columns(const tcapint rows, real1 *vals) const {
-  // Go by blocks of rows, for the sake of the CPU cache.
-  constexpr tcapint BLOCK = 64U;
-  std::vector<real1> buf(BLOCK * d);
-  for (tcapint r = 0U; r < rows; r += BLOCK) {
-    const tcapint n = std::min((tcapint)BLOCK, rows - r);
-    for (tcapint i = 0U; i < n; ++i) {
-      read_row(r + i, buf.data() + i * d);
-    }
-    for (tcapint j = 0U; j < d; ++j) {
-      real1 *out = vals + r + rows * j;
-      for (tcapint i = 0U; i < n; ++i) {
-        out[i] = buf[i * d + j];
-      }
-    }
-  }
-}
-
-// Rotate the last dimension of x, [..., d]. This is the "random rotation" step
-// of TurboQuant. (The seed is fixed, so that generation is repeatable.
-// TurboQuant only needs the rotation to be independent of the data.)
-static TensorPtr apply_rotation(const TensorPtr &x, const SeededRotation &r,
-                                const tcapint d, const bool inverse = false) {
-  if (r.type == NO_ROTATION) {
-    return x;
-  }
-  const TensorPtr xc = Tensor::contiguous(x)->cast(DeviceTag::CPU);
-  const RealStorage &xs = *static_cast<RealStorage *>(xc->storage.get());
-  const tcapint rows = x->get_broadcast_size() / d;
-  std::vector<real1> out(rows * d);
-  std::vector<real1> row(d);
-  for (tcapint i = 0U; i < rows; ++i) {
-    for (tcapint j = 0U; j < d; ++j) {
-      row[j] = xs[xc->offset + i + rows * j];
-    }
-    if (inverse) {
-      r.apply_inverse(row.data(), d);
-    } else {
-      r.apply(row.data(), d);
-    }
-    for (tcapint j = 0U; j < d; ++j) {
-      out[i + rows * j] = row[j];
-    }
-  }
-
-  return std::make_shared<Tensor>(out, x->shape);
 }
 
 // ---------------------------------------------------------------------------
@@ -205,10 +180,253 @@ TensorPtr MultiHeadAttention::forward(const TensorPtr x) {
   const symint B = sh[0];
   const symint T = sh[1];
 
-  TensorPtr Q = W_q->forward(x);
-  TensorPtr K = W_k->forward(x);
-  TensorPtr V = W_v->forward(x);
+  std::vector<LinearPtr> projections{W_q, W_k, W_v};
+  if (W_gate) {
+    projections.push_back(W_gate);
+  }
+  const std::vector<TensorPtr> h = Linear::forward_many(x, projections);
+  TensorPtr Q = h[0U];
+  TensorPtr K = h[1U];
+  TensorPtr V = h[2U];
 
+  // The KV cache is only for inference: in training mode, the whole sequence
+  // is passed on every call, and gradients must flow through K and V.
+  const bool caching = is_caching();
+  if (caching) {
+    prepare_cache((tcapint)B, (tcapint)T);
+  }
+
+  TensorPtr out = (caching && (kv_quant_bits > 0))
+                      ? attend_quantized(Q, K, V, (tcapint)B, (tcapint)T)
+                      : attend(Q, K, V, B, T, caching);
+
+  // (B, T, num_heads * head_dim)
+  if (W_gate) {
+    const real1 *o = dense_data(out);
+    const real1 *g = dense_data(h[3U]);
+    if (o && g) {
+      std::vector<real1> v(o, o + out->get_broadcast_size());
+      dense_gate(v.data(), g, v.size());
+      out = std::make_shared<Tensor>(v, out->shape, false, DeviceTag::CPU);
+    } else {
+      out = out * Tensor::sigmoid(h[3U]);
+    }
+  }
+
+  return W_o->forward(out);
+}
+
+void MultiHeadAttention::prepare_cache(const tcapint &B, const tcapint &T) {
+  if (!is_cache_allocated()) {
+    if (!max_seq_len) {
+      // Not set by set_max_kv_seq_len()
+      max_seq_len = rope ? rope->max_seq_len : 2048U;
+    }
+    cache_len = 0U;
+    cache_batch = B;
+
+    if (kv_quant_bits > 0) {
+      // The largest power of 2 that divides head_dim
+      const size_t block = (size_t)(head_dim & -head_dim);
+      k_rotation = SeededRotation(kv_rotation_type, kv_rotation_seed, block);
+      v_rotation =
+          SeededRotation(kv_rotation_type, kv_rotation_seed + 1U, block);
+
+      // Pre-allocate packed caches
+      // (B * num_kv_heads rows of head_dim values for each position)
+      const tcapint streams = B * (tcapint)num_kv_heads;
+      k_qcache.allocate(max_seq_len, streams, (tcapint)head_dim, kv_quant_bits);
+      v_qcache.allocate(max_seq_len, streams, (tcapint)head_dim, kv_quant_bits);
+    } else {
+      const std::vector<tcapint> shape{B, (tcapint)num_kv_heads, max_seq_len,
+                                       (tcapint)head_dim};
+      k_cache = Tensor::zeros(shape);
+      v_cache = Tensor::zeros(shape);
+    }
+  }
+
+  if (cache_batch != B) {
+    throw std::invalid_argument(
+        "MultiHeadAttention batch size changed while the KV cache is in "
+        "use! (Call reset_cache() first.)");
+  }
+  if ((cache_len + T) > max_seq_len) {
+    throw std::length_error(
+        "MultiHeadAttention KV cache is full! (Call reset_cache(), or raise "
+        "the limit with set_max_kv_seq_len() before the first forward().)");
+  }
+  if (rope && ((cache_len + T) > rope->max_seq_len)) {
+    throw std::invalid_argument(
+        "Input sequence length exceeds maximum RoPE sequence length!");
+  }
+}
+
+TensorPtr MultiHeadAttention::attend_quantized(const TensorPtr &Q,
+                                               const TensorPtr &K,
+                                               const TensorPtr &V,
+                                               const tcapint &B,
+                                               const tcapint &T) {
+  const tcapint d = (tcapint)head_dim;
+  const tcapint H = (tcapint)num_heads;
+  const tcapint kv_heads = (tcapint)num_kv_heads;
+  const tcapint streams = B * kv_heads;
+  const tcapint pos0 = cache_len;
+  const tcapint total = pos0 + T;
+  const std::vector<real1> qs = to_heap(Q);
+  const std::vector<real1> ks = to_heap(K);
+  const std::vector<real1> vs = to_heap(V);
+
+  // Cosine and sine for the rotary embedding, for every new position
+  const tcapint half = d >> 1U;
+  const tcapint pairs = rope ? (rope->rotary_dim >> 1U) : 0U;
+  std::vector<real1> cosines(T * pairs), sines(T * pairs);
+  for (tcapint t = 0U; pairs && (t < T); ++t) {
+    rope->get_angles(pos0 + t, cosines.data() + t * pairs,
+                     sines.data() + t * pairs);
+  }
+
+  // Head h, of "heads", at new position t of sequence b: with its norm, and
+  // its rotary embedding
+  const auto get_row = [&](const std::vector<real1> &from, const tcapint &heads,
+                           const tcapint &b, const tcapint &t, const tcapint &h,
+                           real1 *row) {
+    for (tcapint j = 0U; j < d; ++j) {
+      row[j] = from[b + B * (t + T * (h + heads * j))];
+    }
+  };
+  const auto embed = [&](const std::vector<real1> &weight, const tcapint &t,
+                         real1 *row) {
+    if (!weight.empty()) {
+      dense_rms_norm(row, weight.data(), 1U, d, FP_NORM_EPSILON_F, row);
+    }
+    const real1 *c = cosines.data() + t * pairs;
+    const real1 *s = sines.data() + t * pairs;
+    for (tcapint i = 0U; i < pairs; ++i) {
+      const real1 x0 = row[i], x1 = row[i + half];
+      row[i] = c[i] * x0 - s[i] * x1;
+      row[i + half] = c[i] * x1 + s[i] * x0;
+    }
+  };
+  std::vector<real1> q_weight, k_weight;
+  if (q_norm) {
+    q_weight = q_norm->get_weight();
+    k_weight = k_norm->get_weight();
+  }
+
+  // Rotate the new keys and values, and append them. This is the "random
+  // rotation" step of TurboQuant. (The seed is fixed, so that generation is
+  // repeatable. TurboQuant only needs the rotation to be independent of the
+  // data.) Rows are in order of sequence position.
+  std::vector<real1> row(d);
+  for (tcapint t = 0U; t < T; ++t) {
+    for (tcapint i = 0U; i < streams; ++i) {
+      const tcapint r = (pos0 + t) * streams + i;
+      get_row(ks, kv_heads, i % B, t, i / B, row.data());
+      embed(k_weight, t, row.data());
+      k_rotation.apply(row.data(), d);
+      k_qcache.write_row(r, row.data());
+      get_row(vs, kv_heads, i % B, t, i / B, row.data());
+      v_rotation.apply(row.data(), d);
+      v_qcache.write_row(r, row.data());
+    }
+  }
+  cache_len = total;
+
+  // Query head h attends to key/value head h % num_kv_heads. So, a pair of a
+  // sequence and a key head is independent of all of the others, and it has
+  // "count" queries: T for each of the query heads in its group.
+  const tcapint groups = H / kv_heads;
+  const tcapint count = groups * T;
+  const real1 scale = (real1)(ONE_R1_F / std::sqrt((real1_f)d));
+  std::vector<real1> out(B * T * H * d);
+  const auto run_stream = [&](const tcapint &i) {
+    const tcapint b = i % B;
+    const tcapint kv = i / B;
+    std::vector<real1> q(count * d), y(count * d, ZERO_R1), v(d);
+    std::vector<real1> w(count * total);
+    for (tcapint n = 0U; n < count; ++n) {
+      real1 *qn = q.data() + n * d;
+      get_row(qs, H, b, n % T, kv + kv_heads * (n / T), qn);
+      embed(q_weight, n % T, qn);
+      // (Match the rotated basis of the keys.)
+      k_rotation.apply(qn, d);
+    }
+
+    // Read every row of the cache only once, for all of the queries. A query
+    // only attends to positions up to its own.
+    for (tcapint p = 0U; p < total; ++p) {
+      k_qcache.read_row(p * streams + i, v.data());
+      for (tcapint n = 0U; n < count; ++n) {
+        if (p <= (pos0 + n % T)) {
+          w[n * total + p] = scale * dense_dot(q.data() + n * d, v.data(), d);
+        }
+      }
+    }
+    for (tcapint n = 0U; n < count; ++n) {
+      real1 *wn = w.data() + n * total;
+      const tcapint end = pos0 + n % T + 1U;
+      const real1 top = *std::max_element(wn, wn + end);
+      real1_f sum = ZERO_R1_F;
+      for (tcapint p = 0U; p < end; ++p) {
+        wn[p] = (real1)std::exp(wn[p] - top);
+        sum += (real1_f)wn[p];
+      }
+      for (tcapint p = 0U; p < end; ++p) {
+        wn[p] = (real1)((real1_f)wn[p] / sum);
+      }
+    }
+    for (tcapint p = 0U; p < total; ++p) {
+      v_qcache.read_row(p * streams + i, v.data());
+      for (tcapint n = 0U; n < count; ++n) {
+        if (p <= (pos0 + n % T)) {
+          dense_axpy(w[n * total + p], v.data(), y.data() + n * d, d);
+        }
+      }
+    }
+
+    // Rotate the output back from the basis of the values.
+    for (tcapint n = 0U; n < count; ++n) {
+      real1 *yn = y.data() + n * d;
+      v_rotation.apply_inverse(yn, d);
+      const tcapint h = kv + kv_heads * (n / T);
+      for (tcapint j = 0U; j < d; ++j) {
+        out[b + B * (n % T + T * (h + H * j))] = yn[j];
+      }
+    }
+  };
+
+#if WEED_ENABLE_PTHREAD
+  const tcapint MIN_WORK = 1U << 18U;
+  const tcapint threads =
+      std::min(std::min((tcapint)pfControl.GetNumCores(), streams),
+               (tcapint)(streams * total * d * (2U * count + 4U)) / MIN_WORK);
+  std::atomic<tcapint> next(0U);
+  const auto run = [&]() {
+    for (tcapint i = next++; i < streams; i = next++) {
+      run_stream(i);
+    }
+  };
+  std::vector<std::future<void>> futures;
+  for (tcapint t = 1U; t < threads; ++t) {
+    futures.push_back(std::async(std::launch::async, run));
+  }
+  run();
+  for (std::future<void> &f : futures) {
+    f.get();
+  }
+#else
+  for (tcapint i = 0U; i < streams; ++i) {
+    run_stream(i);
+  }
+#endif
+
+  return std::make_shared<Tensor>(out, std::vector<tcapint>{B, T, H * d}, false,
+                                  DeviceTag::CPU);
+}
+
+TensorPtr MultiHeadAttention::attend(TensorPtr Q, TensorPtr K, TensorPtr V,
+                                     const symint &B, const symint &T,
+                                     const bool &caching) {
   Q = Tensor::reshape(Q, std::vector<symint>{B, T, num_heads, head_dim});
   K = Tensor::reshape(K, std::vector<symint>{B, T, num_kv_heads, head_dim});
   V = Tensor::reshape(V, std::vector<symint>{B, T, num_kv_heads, head_dim});
@@ -223,10 +441,6 @@ TensorPtr MultiHeadAttention::forward(const TensorPtr x) {
   K = Tensor::transpose(K, 1, 2); // [B, kv_heads,   T, head_dim]
   V = Tensor::transpose(V, 1, 2); // [B, kv_heads,   T, head_dim]
 
-  // The KV cache is only for inference: in training mode, the whole sequence
-  // is passed on every call, and gradients must flow through K and V.
-  const bool caching = is_caching();
-
   // Absolute position of the first new token
   const tcapint pos0 = caching ? cache_len : 0U;
 
@@ -238,124 +452,16 @@ TensorPtr MultiHeadAttention::forward(const TensorPtr x) {
 
   if (caching) {
     const tcapint T_new = (tcapint)T;
-
-    if (!is_cache_allocated()) {
-      if (!max_seq_len) {
-        // Not set by set_max_kv_seq_len()
-        max_seq_len = rope ? rope->max_seq_len : 2048U;
-      }
-      cache_len = 0U;
-      cache_batch = (tcapint)B;
-
-      if (kv_quant_bits > 0) {
-        // The largest power of 2 that divides head_dim
-        const size_t block = (size_t)(head_dim & -head_dim);
-        k_rotation = SeededRotation(kv_rotation_type, kv_rotation_seed, block);
-        v_rotation =
-            SeededRotation(kv_rotation_type, kv_rotation_seed + 1U, block);
-
-        // Pre-allocate packed caches
-        // (B * num_kv_heads rows of head_dim values for each position)
-        const tcapint streams = (tcapint)B * (tcapint)num_kv_heads;
-        k_qcache.allocate(max_seq_len, streams, (tcapint)head_dim,
-                          kv_quant_bits);
-        v_qcache.allocate(max_seq_len, streams, (tcapint)head_dim,
-                          kv_quant_bits);
-      } else {
-        k_cache = Tensor::zeros({(tcapint)B, (tcapint)num_kv_heads, max_seq_len,
-                                 (tcapint)head_dim});
-        v_cache = Tensor::zeros({(tcapint)B, (tcapint)num_kv_heads, max_seq_len,
-                                 (tcapint)head_dim});
-      }
-    }
-
-    if (cache_batch != (tcapint)B) {
-      throw std::invalid_argument(
-          "MultiHeadAttention batch size changed while the KV cache is in "
-          "use! (Call reset_cache() first.)");
-    }
-    if ((cache_len + T_new) > max_seq_len) {
-      throw std::length_error(
-          "MultiHeadAttention KV cache is full! (Call reset_cache(), or raise "
-          "the limit with set_max_kv_seq_len() before the first forward().)");
-    }
-
-    // Rotate K and V before storing
-    TensorPtr K_store = K;
-    TensorPtr V_store = V;
-    if (kv_quant_bits > 0) {
-      K_store = apply_rotation(K, k_rotation, (tcapint)head_dim);
-      V_store = apply_rotation(V, v_rotation, (tcapint)head_dim);
-    }
-
-    if (kv_quant_bits > 0) {
-      // Write new tokens into packed cache
-      // K_store shape: [B, num_kv_heads, T_new, head_dim]
-      // Tensors are column-major, so in the flattened [n_rows, head_dim] view,
-      // row r = b + B * (h + num_kv_heads * t): rows are appended in order of
-      // sequence position, and element (r, j) is at flat index r + n_rows * j.
-      const tcapint hd = (tcapint)head_dim;
-      const tcapint rows_per_pos = (tcapint)B * (tcapint)num_kv_heads;
-      const tcapint n_rows = rows_per_pos * T_new;
-      // (Copy to CPU in one read: indexing GPU storage directly would be a
-      // separate, blocking transfer for every element.)
-      TensorPtr K_flat_ptr =
-          Tensor::reshape(K_store,
-                          std::vector<symint>{(symint)n_rows, (symint)hd})
-              ->cast(DeviceTag::CPU);
-      TensorPtr V_flat_ptr =
-          Tensor::reshape(V_store,
-                          std::vector<symint>{(symint)n_rows, (symint)hd})
-              ->cast(DeviceTag::CPU);
-      RealTensor *K_flat = static_cast<RealTensor *>(K_flat_ptr.get());
-      RealTensor *V_flat = static_cast<RealTensor *>(V_flat_ptr.get());
-
-      // Write rows into packed cache
-      const tcapint base_row = cache_len * rows_per_pos;
-      std::vector<real1> row_buf(hd);
-      for (tcapint i = 0U; i < n_rows; ++i) {
-        for (tcapint j = 0U; j < hd; ++j) {
-          row_buf[j] = (*K_flat)[i + n_rows * j];
-        }
-        k_qcache.write_row(base_row + i, row_buf.data());
-        for (tcapint j = 0U; j < hd; ++j) {
-          row_buf[j] = (*V_flat)[i + n_rows * j];
-        }
-        v_qcache.write_row(base_row + i, row_buf.data());
-      }
-      cache_len += T_new;
-
-      // Reconstruct K and V tensors from packed cache for attention
-      // (column-major: element (r, j) goes to flat index r + total_rows * j)
-      const tcapint total_rows = cache_len * rows_per_pos;
-      std::vector<real1> k_data(total_rows * hd);
-      std::vector<real1> v_data(total_rows * hd);
-      k_qcache.read_columns(total_rows, k_data.data());
-      v_qcache.read_columns(total_rows, v_data.data());
-
-      K = std::make_shared<Tensor>(
-          k_data, std::vector<tcapint>{(tcapint)B, (tcapint)num_kv_heads,
-                                       cache_len, hd});
-      V = std::make_shared<Tensor>(
-          v_data, std::vector<tcapint>{(tcapint)B, (tcapint)num_kv_heads,
-                                       cache_len, hd});
-
-      // Rotate Q to match rotated K basis
-      Q = apply_rotation(Q, k_rotation, (tcapint)head_dim);
-
-    } else {
-      // Unquantized path — unchanged
-      TensorPtr k_slot = Tensor::slice(k_cache, 2, cache_len, T_new);
-      TensorPtr v_slot = Tensor::slice(v_cache, 2, cache_len, T_new);
-      // (The cache is placed on a device by its own, full size, so the new
-      // keys and values might have to be moved to it.)
-      const DeviceTag cache_dtag = k_cache->storage->device;
-      Weed::add_in_place(*k_slot, *(K_store->cast(cache_dtag)));
-      Weed::add_in_place(*v_slot, *(V_store->cast(cache_dtag)));
-      cache_len += T_new;
-      K = Tensor::slice(k_cache, 2, 0, cache_len);
-      V = Tensor::slice(v_cache, 2, 0, cache_len);
-    }
+    TensorPtr k_slot = Tensor::slice(k_cache, 2, cache_len, T_new);
+    TensorPtr v_slot = Tensor::slice(v_cache, 2, cache_len, T_new);
+    // (The cache is placed on a device by its own, full size, so the new
+    // keys and values might have to be moved to it.)
+    const DeviceTag cache_dtag = k_cache->storage->device;
+    Weed::add_in_place(*k_slot, *(K->cast(cache_dtag)));
+    Weed::add_in_place(*v_slot, *(V->cast(cache_dtag)));
+    cache_len += T_new;
+    K = Tensor::slice(k_cache, 2, 0, cache_len);
+    V = Tensor::slice(v_cache, 2, 0, cache_len);
   }
 
   // GQA: query head h attends to key/value head h % num_kv_heads. (Tensors are
@@ -414,20 +520,8 @@ TensorPtr MultiHeadAttention::forward(const TensorPtr x) {
   // (B, T, H, head_dim)
   out = Tensor::transpose(out, 1, 2);
 
-  // TurboQuant: rotate output back from V's rotated basis
-  if (caching && kv_quant_bits > 0) {
-    out = apply_rotation(out, v_rotation, (tcapint)head_dim, true);
-  }
-
   // (B, T, num_heads * head_dim)
-  const symint attn_dim = (symint)num_heads * (symint)head_dim;
-  out = Tensor::reshape(out, {B, T, attn_dim});
-  if (W_gate) {
-    out = out * Tensor::sigmoid(W_gate->forward(x));
-  }
-  out = W_o->forward(out);
-
-  return out;
+  return Tensor::reshape(out, std::vector<symint>{B, T, num_heads * head_dim});
 }
 
 void MultiHeadAttention::save(std::ostream &os) const {

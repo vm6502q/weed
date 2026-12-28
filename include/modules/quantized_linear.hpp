@@ -86,6 +86,11 @@ struct QuantizedLinear : public Linear {
 
   TensorPtr forward(const TensorPtr x) override;
   /**
+   * See Linear::forward_many().
+   */
+  static std::vector<TensorPtr>
+  forward_quantized(const TensorPtr x, const std::vector<QuantizedLinear *> &l);
+  /**
    * The product with the matrix (without the bias), on the CPU and in this
    * thread alone, so that several threads can each work on a different layer
    *
@@ -120,8 +125,6 @@ private:
   bool is_gpu_allowed = true;
 
   bool load_gpu();
-  void gpu_matmul(const std::vector<real1> &x, const tcapint &rows,
-                  std::vector<real1> &y);
 #endif
 };
 typedef std::shared_ptr<QuantizedLinear> QuantizedLinearPtr;

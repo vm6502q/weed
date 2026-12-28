@@ -14,6 +14,9 @@
 #include "modules/module.hpp"
 
 namespace Weed {
+struct Linear;
+typedef std::shared_ptr<Linear> LinearPtr;
+
 /**
  * Linear module to train $y = xW^T + b$
  */
@@ -43,13 +46,19 @@ struct Linear : public Module {
    * x is column-major, [rows, in_features]. The result is [out_features, rows].
    */
   std::vector<real1> forward_small(const real1 *x, const tcapint &rows) const;
+  /**
+   * Apply several independent layers to the same input
+   *
+   * (For quantized layers on a GPU, this takes about as long as one of them.)
+   */
+  static std::vector<TensorPtr> forward_many(const TensorPtr x,
+                                             const std::vector<LinearPtr> &l);
   std::vector<ParameterPtr> parameters() override;
   /**
    * Serialize storage to ostream
    */
   void save(std::ostream &) const override;
 };
-typedef std::shared_ptr<Linear> LinearPtr;
 
 /**
  * Convert the weights of a layer that is held by a containing module
