@@ -63,4 +63,11 @@ train_step_adam(_In_ uintw mid, _In_ uintw n, _In_reads_(n) uintw *shape,
 MICROSOFT_QUANTUM_DECL void reset_adam(_In_ uintw mid);
 MICROSOFT_QUANTUM_DECL void reset_kv_cache(_In_ uintw mid);
 MICROSOFT_QUANTUM_DECL void set_max_kv_seq_len(_In_ uintw mid, _In_ uintw m);
+/**
+ * Choose how a quantized KV cache randomizes keys and values: 0 for not at all,
+ * 1 for seeded, random unitaries (default), 2 for random signs and a Hadamard
+ * transform, and 3 for Haar-random, local unitaries (see RotationType)
+ */
+MICROSOFT_QUANTUM_DECL void set_kv_rotation(_In_ uintw mid, _In_ uintw type,
+                                            _In_ uintw seed);
 }

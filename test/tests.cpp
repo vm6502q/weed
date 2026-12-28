@@ -25,6 +25,7 @@
 #include "modules/learned_positional_encoding.hpp"
 #include "modules/linear.hpp"
 #include "modules/positional_encoding.hpp"
+#include "modules/quantized_linear.hpp"
 #include "modules/qwen_decoder_layer.hpp"
 #include "modules/sequential.hpp"
 #include "modules/transformer_encoder_layer.hpp"
@@ -2153,5 +2154,101 @@ TEST_CASE("test_mean_axis_extent_one") {
   Tensor::backward(Tensor::sum(d));
   for (const real1_f &v : to_vector(Tensor::detach(x->grad))) {
     REQUIRE_FLOAT(v, R(0));
+  }
+}
+
+TEST_CASE("test_seeded_rotation") {
+  const size_t d = 64U;
+  std::vector<real1> a(2U * d), b(2U * d);
+  for (size_t i = 0U; i < a.size(); ++i) {
+    a[i] = R(((i * 37U) % 101U) / 50.0 - 1.0);
+    b[i] = R(((i * 53U) % 97U) / 48.0 - 1.0);
+  }
+  auto dot = [](const std::vector<real1> &x, const std::vector<real1> &y) {
+    double s = 0.0;
+    for (size_t i = 0U; i < x.size(); ++i) {
+      s += (double)x[i] * (double)y[i];
+    }
+    return s;
+  };
+
+  for (const RotationType t :
+       {NO_ROTATION, UNITARY_ROTATION, HADAMARD_ROTATION, HAAR_ROTATION}) {
+    const SeededRotation r(t, 7U, d);
+    std::vector<real1> ra = a, rb = b;
+    r.apply(ra.data(), ra.size());
+    r.apply(rb.data(), rb.size());
+    REQUIRE(std::abs(dot(ra, rb) - dot(a, b)) < 1e-3);
+    REQUIRE((t == NO_ROTATION) == (std::abs(ra[0U] - a[0U]) < 1e-3));
+
+    // Repeatable from the seed alone, and different for another seed
+    std::vector<real1> again = a, other = a;
+    SeededRotation(t, 7U, d).apply(again.data(), again.size());
+    SeededRotation(t, 8U, d).apply(other.data(), other.size());
+    REQUIRE(again == ra);
+    REQUIRE((other == ra) == (t == NO_ROTATION));
+
+    r.apply_inverse(ra.data(), ra.size());
+    for (size_t i = 0U; i < a.size(); ++i) {
+      REQUIRE(std::abs(ra[i] - a[i]) < 1e-4);
+    }
+  }
+
+  REQUIRE_THROWS(SeededRotation(UNITARY_ROTATION, 7U, 48U));
+}
+
+TEST_CASE("test_seeded_rotation_is_portable") {
+  // Any compiler (and the Python converter) must get this from the seed.
+  std::vector<real1> v{R(1), R(0), R(0), R(0), R(0), R(0), R(0), R(0)};
+  SeededRotation(UNITARY_ROTATION, 1U, 8U).apply(v.data(), 8U);
+  const std::vector<real1_f> expected{0.3332949f, 0.3727124f,  -0.4977139f,
+                                      0.0477586f, -0.3957912f, -0.3055312f,
+                                      0.4806060f, -0.1379052f};
+  for (size_t i = 0U; i < 8U; ++i) {
+    REQUIRE(std::abs(v[i] - expected[i]) < 1e-5);
+  }
+}
+
+TEST_CASE("test_quantized_linear") {
+  // (Not a multiple of the block size)
+  const tcapint in = 100U, out = 9U, rows = 5U;
+  for (const bool is_bias : {false, true}) {
+    Linear l(in, out, is_bias, true, DType::REAL, TEST_DTAG);
+    std::vector<real1> xv(rows * in);
+    for (size_t i = 0U; i < xv.size(); ++i) {
+      xv[i] = R(((i * 37U) % 101U) / 50.0 - 1.0);
+    }
+    TensorPtr x = std::make_shared<Tensor>(
+        xv, std::vector<tcapint>{1U, rows, in}, false, TEST_DTAG);
+    l.eval();
+    const std::vector<real1_f> y = to_vector(l.forward(x));
+    double norm = 0.0;
+    for (const real1_f &v : y) {
+      norm += v * v;
+    }
+
+    for (const int bits : {4, 8}) {
+      for (const RotationType t :
+           {NO_ROTATION, UNITARY_ROTATION, HADAMARD_ROTATION, HAAR_ROTATION}) {
+        QuantizedLinear q(l, bits, 3U, t);
+        const TensorPtr yq = q.forward(x);
+        REQUIRE(yq->shape == std::vector<tcapint>{1U, rows, out});
+        const std::vector<real1_f> yv = to_vector(yq);
+        double err = 0.0;
+        for (size_t i = 0U; i < y.size(); ++i) {
+          err += (yv[i] - y[i]) * (yv[i] - y[i]);
+        }
+        REQUIRE(std::sqrt(err / norm) < ((bits == 4) ? 0.25 : 0.025));
+
+        // Through a file
+        std::stringstream ss;
+        q.save(ss);
+        const ModulePtr m = Module::load(ss);
+        REQUIRE(m->mtype == QUANTIZED_LINEAR_T);
+        REQUIRE(m->parameters().size() == (is_bias ? 1U : 0U));
+        REQUIRE(to_vector(m->forward(x)) == yv);
+      }
+    }
+    REQUIRE_THROWS(QuantizedLinear(l, 5));
   }
 }

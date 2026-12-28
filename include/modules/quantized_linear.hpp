@@ -1,0 +1,93 @@
+//////////////////////////////////////////////////////////////////////////////////////
+//
+// (C) Daniel Strano and the Qrack contributors 2026. All rights reserved.
+//
+// Weed is for minimalist AI/ML inference and backprogation in the style of
+// Qrack.
+//
+// Quantization based on TurboQuant (Zandieh et al., arXiv:2504.19874), with
+// the seeded unitary randomization of Qrack (Dan Strano and Anthropic Claude).
+//
+// Licensed under the GNU Lesser General Public License V3.
+// See LICENSE.md in the project root or
+// https://www.gnu.org/licenses/lgpl-3.0.en.html for details.
+
+#pragma once
+
+#include "common/seeded_rotation.hpp"
+#include "modules/linear.hpp"
+#if ENABLE_GPU
+#include "devices/gpu_device.hpp"
+#endif
+
+namespace Weed {
+/**
+ * A Linear layer with its weight matrix compressed to 4 or 8 bits per element,
+ * for inference
+ *
+ * The weights into each output feature are a vector, which is cut into blocks.
+ * Every block is randomly rotated, as given by one seed for the whole matrix,
+ * and rounded to a uniform grid with a scale of its own. Since rotation
+ * preserves inner products, the weights are never rotated back: forward()
+ * applies the same rotation to its input, instead.
+ */
+struct QuantizedLinear : public Linear {
+  enum : tcapint { BLOCK = 64U };
+
+  int bits;
+  RotationType rotation_type;
+  uint64_t seed;
+  SeededRotation rotation;
+  tcapint blocks; // in each column
+  // Column-major: [blocks, out_features]
+  std::vector<real1> scales;
+  // [BLOCK * blocks, out_features], in two's complement. For 4 bits, the even
+  // elements are in the low half of each byte.
+  std::vector<int8_t> codes;
+
+  QuantizedLinear() { mtype = QUANTIZED_LINEAR_T; }
+  /**
+   * Compress an existing layer
+   */
+  QuantizedLinear(const Linear &l, const int &bits_, const uint64_t &seed_ = 0U,
+                  const RotationType &t = UNITARY_ROTATION);
+
+  /**
+   * Bytes for each column of "codes"
+   */
+  size_t column_bytes() const { return (size_t)(blocks * BLOCK * bits) >> 3U; }
+
+  std::vector<ParameterPtr> parameters() override {
+    return bias ? std::vector<ParameterPtr>{bias} : std::vector<ParameterPtr>();
+  }
+
+  void migrate_cpu() override;
+  void migrate_gpu() override;
+
+  TensorPtr forward(const TensorPtr x) override;
+
+  void save(std::ostream &) const override;
+  /**
+   * Load all that follows the module type
+   */
+  static LinearPtr load_quantized(std::istream &);
+
+private:
+  void init();
+  void cpu_matmul(const std::vector<real1> &x, const tcapint &rows,
+                  std::vector<real1> &y) const;
+#if ENABLE_GPU
+  // Set once the matrix is on the GPU
+  GpuDevicePtr dev;
+  BufferPtr code_buffer;
+  BufferPtr scale_buffer;
+  BufferPtr arg_buffer;
+  bool is_gpu_allowed = true;
+
+  bool load_gpu();
+  void gpu_matmul(const std::vector<real1> &x, const tcapint &rows,
+                  std::vector<real1> &y);
+#endif
+};
+typedef std::shared_ptr<QuantizedLinear> QuantizedLinearPtr;
+} // namespace Weed

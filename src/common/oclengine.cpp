@@ -162,7 +162,8 @@ const std::vector<OCLKernelHandle> OCLEngine::kernelHandles{
     OCLKernelHandle(OCL_API_GATHER_REAL, "gather_real"),
     OCLKernelHandle(OCL_API_GATHER_COMPLEX, "gather_complex"),
     OCLKernelHandle(OCL_API_SCATTER_REAL, "scatter_real"),
-    OCLKernelHandle(OCL_API_SCATTER_COMPLEX, "scatter_complex")
+    OCLKernelHandle(OCL_API_SCATTER_COMPLEX, "scatter_complex"),
+    OCLKernelHandle(OCL_API_MATMUL_QUANTIZED, "matmul_quantized")
 };
 // clang-format on
 

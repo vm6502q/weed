@@ -1,0 +1,360 @@
+//////////////////////////////////////////////////////////////////////////////////////
+//
+// (C) Daniel Strano and the Qrack contributors 2026. All rights reserved.
+//
+// Weed is for minimalist AI/ML inference and backprogation in the style of
+// Qrack.
+//
+// Quantization based on TurboQuant (Zandieh et al., arXiv:2504.19874), with
+// the seeded unitary randomization of Qrack (Dan Strano and Anthropic Claude).
+//
+// Licensed under the GNU Lesser General Public License V3.
+// See LICENSE.md in the project root or
+// https://www.gnu.org/licenses/lgpl-3.0.en.html for details.
+
+#include "modules/quantized_linear.hpp"
+#include "common/parallel_for.hpp"
+#include "common/serializer.hpp"
+#include "storage/all_storage.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <iostream>
+#if WEED_ENABLE_PTHREAD
+#include <future>
+#endif
+
+// Let the compiler use wide vector instructions where the CPU has them, without
+// needing them everywhere.
+#if defined(__x86_64__) && defined(__linux__) && defined(__GLIBC__) &&         \
+    defined(__GNUC__) && !defined(__clang__) && !defined(__ANDROID__)
+#define WEED_SIMD_CLONES                                                       \
+  __attribute__((target_clones("avx512f", "arch=haswell", "default")))
+#else
+#define WEED_SIMD_CLONES
+#endif
+
+namespace Weed {
+// Step size of the uniform quantizer with the least mean squared error, for a
+// standard normal distribution
+static real1_f quantizer_step(const int &bits) {
+  return (bits == 4) ? 0.3352f : 0.0308f;
+}
+
+// Product of every (rotated) input row with one column of the matrix
+WEED_SIMD_CLONES
+static void dot_column(const int8_t *codes, const real1 *scales, const real1 *x,
+                       const size_t rows, const size_t blocks, real1 *out) {
+  constexpr size_t BLOCK = QuantizedLinear::BLOCK;
+  constexpr size_t LANES = 16U;
+  const size_t width = blocks * BLOCK;
+  for (size_t m = 0U; m < rows; ++m) {
+    out[m] = ZERO_R1;
+  }
+  for (size_t b = 0U; b < blocks; ++b) {
+    const int8_t *c = codes + b * BLOCK;
+    real1 w[BLOCK];
+    for (size_t j = 0U; j < BLOCK; ++j) {
+      w[j] = ((real1)c[j] + (real1)0.5f) * scales[b];
+    }
+    for (size_t m = 0U; m < rows; ++m) {
+      const real1 *v = x + b * BLOCK + m * width;
+      // (Separate sums let the compiler vectorize this, in strict arithmetic.)
+      real1 acc[LANES] = {};
+      for (size_t j = 0U; j < BLOCK; j += LANES) {
+        for (size_t k = 0U; k < LANES; ++k) {
+          acc[k] += w[j + k] * v[j + k];
+        }
+      }
+      real1 sum = ZERO_R1;
+      for (size_t k = 0U; k < LANES; ++k) {
+        sum += acc[k];
+      }
+      out[m] += sum;
+    }
+  }
+}
+
+static void unpack_nibbles(const int8_t *in, const size_t &bytes, int8_t *out) {
+  for (size_t i = 0U; i < bytes; ++i) {
+    const int b = in[i];
+    out[i << 1U] = (int8_t)(((b & 15) ^ 8) - 8);
+    out[(i << 1U) | 1U] = (int8_t)(b >> 4);
+  }
+}
+
+void QuantizedLinear::init() {
+  if ((bits != 4) && (bits != 8)) {
+    throw std::invalid_argument("QuantizedLinear must use 4 or 8 bits!");
+  }
+  blocks = (in_features + BLOCK - 1U) / BLOCK;
+  rotation = SeededRotation(rotation_type, seed, BLOCK);
+#if ENABLE_GPU && WEED_ENABLE_ENV_VARS
+  const char *d = getenv("WEED_QUANTIZED_DEVICE");
+  is_gpu_allowed = !d || (std::string(d) != "cpu");
+#endif
+}
+
+QuantizedLinear::QuantizedLinear(const Linear &l, const int &bits_,
+                                 const uint64_t &seed_, const RotationType &t) {
+  mtype = QUANTIZED_LINEAR_T;
+  in_features = l.in_features;
+  out_features = l.out_features;
+  bias = l.bias;
+  bits = bits_;
+  seed = seed_;
+  rotation_type = t;
+  init();
+
+  if (l.weight->storage->dtype != DType::REAL) {
+    throw std::invalid_argument("QuantizedLinear is only for real weights!");
+  }
+  const TensorPtr w = l.weight->cast(DeviceTag::CPU);
+  const RealStorage &ws = *static_cast<RealStorage *>(w->storage.get());
+  const real1_f grid = quantizer_step(bits);
+  const int half = 1 << (bits - 1);
+  scales.assign(blocks * out_features, ZERO_R1);
+  codes.assign(column_bytes() * out_features, 0);
+  std::vector<real1> v(blocks * BLOCK);
+  for (tcapint n = 0U; n < out_features; ++n) {
+    std::fill(v.begin(), v.end(), ZERO_R1);
+    for (tcapint k = 0U; k < in_features; ++k) {
+      v[k] = ws[w->offset + k * w->stride[0U] + n * w->stride[1U]];
+    }
+    rotation.apply(v.data(), v.size());
+    for (tcapint b = 0U; b < blocks; ++b) {
+      const real1 *vb = v.data() + b * BLOCK;
+      real1_f sqr = ZERO_R1_F;
+      for (tcapint j = 0U; j < BLOCK; ++j) {
+        sqr += (real1_f)vb[j] * (real1_f)vb[j];
+      }
+      const real1_f step = grid * std::sqrt(sqr / BLOCK);
+      if (!(step > ZERO_R1_F)) {
+        continue;
+      }
+      real1_f dot = ZERO_R1_F;
+      real1_f norm = ZERO_R1_F;
+      for (tcapint j = 0U; j < BLOCK; ++j) {
+        const int q = std::max(
+            -half, std::min(half - 1, (int)std::floor((real1_f)vb[j] / step)));
+        dot += (q + 0.5f) * (real1_f)vb[j];
+        norm += (q + 0.5f) * (q + 0.5f);
+        const size_t e = b * BLOCK + j;
+        int8_t *c = codes.data() + n * column_bytes();
+        if (bits == 8) {
+          c[e] = (int8_t)q;
+        } else {
+          c[e >> 1U] |= (int8_t)((q & 15) << ((e & 1U) << 2U));
+        }
+      }
+      // The least-squares scale, given the codes
+      scales[b + n * blocks] = (real1)(dot / norm);
+    }
+  }
+}
+
+void QuantizedLinear::cpu_matmul(const std::vector<real1> &x,
+                                 const tcapint &rows,
+                                 std::vector<real1> &y) const {
+  const size_t width = blocks * BLOCK;
+
+  auto run = [&](const tcapint begin, const tcapint end) {
+    std::vector<int8_t> unpacked((bits == 4) ? width : 0U);
+    for (tcapint n = begin; n < end; ++n) {
+      const int8_t *c = codes.data() + n * column_bytes();
+      if (bits == 4) {
+        unpack_nibbles(c, width >> 1U, unpacked.data());
+        c = unpacked.data();
+      }
+      dot_column(c, scales.data() + n * blocks, x.data(), rows, blocks,
+                 y.data() + n * rows);
+    }
+  };
+
+#if WEED_ENABLE_PTHREAD
+  // (ParallelFor splits work by the count of items, and columns are large
+  // items.)
+  const tcapint MIN_WORK = 1U << 19U;
+  const tcapint threads =
+      std::min((tcapint)pfControl.GetNumCores(),
+               (tcapint)(rows * width * out_features) / MIN_WORK);
+  if (threads > 1U) {
+    const tcapint stride = (out_features + threads - 1U) / threads;
+    std::vector<std::future<void>> futures;
+    for (tcapint n = stride; n < out_features; n += stride) {
+      futures.push_back(std::async(std::launch::async, run, n,
+                                   std::min(n + stride, out_features)));
+    }
+    run(0U, stride);
+    for (std::future<void> &f : futures) {
+      f.get();
+    }
+
+    return;
+  }
+#endif
+  run(0U, out_features);
+}
+
+#if ENABLE_GPU
+bool QuantizedLinear::load_gpu() {
+  if (code_buffer) {
+    return true;
+  }
+  if (!is_gpu_allowed) {
+    return false;
+  }
+
+  try {
+    dev = OCLEngine::Instance().GetWeedDevice(-1);
+    // On the GPU, neighboring columns are processed together, so interleave
+    // them: [out_features, 32-bit words] and [out_features, blocks].
+    const size_t words = column_bytes() >> 2U;
+    std::vector<uint32_t> c(words * out_features);
+    std::vector<real1> s(blocks * out_features);
+    for (tcapint n = 0U; n < out_features; ++n) {
+      const int8_t *col = codes.data() + n * column_bytes();
+      for (size_t w = 0U; w < words; ++w) {
+        uint32_t v = 0U;
+        for (size_t i = 0U; i < 4U; ++i) {
+          v |= ((uint32_t)(uint8_t)col[(w << 2U) | i]) << (i << 3U);
+        }
+        c[n + w * out_features] = v;
+      }
+      for (tcapint b = 0U; b < blocks; ++b) {
+        s[n + b * out_features] = scales[b + n * blocks];
+      }
+    }
+    tcapint args[2U] = {blocks, (tcapint)bits};
+    const cl_mem_flags flags = CL_MEM_COPY_HOST_PTR | CL_MEM_READ_ONLY;
+    scale_buffer = dev->MakeBuffer(flags, sizeof(real1) * s.size(), s.data());
+    arg_buffer = dev->MakeBuffer(flags, sizeof(args), args);
+    code_buffer = dev->MakeBuffer(flags, sizeof(uint32_t) * c.size(), c.data());
+  } catch (const std::exception &e) {
+    std::cout << "Can't put a quantized matrix on the GPU, so it stays on the "
+                 "CPU: "
+              << e.what() << std::endl;
+    migrate_cpu();
+    is_gpu_allowed = false;
+  }
+
+  return !!code_buffer;
+}
+
+void QuantizedLinear::gpu_matmul(const std::vector<real1> &x,
+                                 const tcapint &rows, std::vector<real1> &y) {
+  dev->CallAndRead(OCLAPI::OCL_API_MATMUL_QUANTIZED,
+                   {code_buffer, scale_buffer, arg_buffer}, x.data(),
+                   sizeof(real1) * x.size(), y.data(), sizeof(real1) * y.size(),
+                   out_features, rows);
+}
+#endif
+
+void QuantizedLinear::migrate_cpu() {
+  // (The matrix always has a copy in general heap.)
+#if ENABLE_GPU
+  code_buffer = nullptr;
+  scale_buffer = nullptr;
+  arg_buffer = nullptr;
+#endif
+}
+void QuantizedLinear::migrate_gpu() {
+#if ENABLE_GPU
+  load_gpu();
+#endif
+}
+
+TensorPtr QuantizedLinear::forward(const TensorPtr x) {
+  if (x->requires_grad) {
+    throw std::domain_error("QuantizedLinear is only for inference! (Train the "
+                            "original model, and then quantize it.)");
+  }
+  if (x->storage->dtype != DType::REAL) {
+    throw std::invalid_argument("QuantizedLinear is only for real inputs!");
+  }
+  if (x->shape.back() != in_features) {
+    throw std::invalid_argument("QuantizedLinear input size mismatch!");
+  }
+
+  // Collect the rows, padded to whole blocks, and rotate them.
+  const TensorPtr xc = Tensor::contiguous(x)->cast(DeviceTag::CPU);
+  const RealStorage &xs = *static_cast<RealStorage *>(xc->storage.get());
+  const tcapint rows = x->get_broadcast_size() / in_features;
+  const size_t width = blocks * BLOCK;
+  std::vector<real1> in(rows * width);
+  for (tcapint k = 0U; k < in_features; ++k) {
+    for (tcapint m = 0U; m < rows; ++m) {
+      in[k + m * width] = xs[xc->offset + m + k * rows];
+    }
+  }
+  rotation.apply(in.data(), in.size());
+
+  std::vector<real1> out(rows * out_features);
+#if ENABLE_GPU
+  if (load_gpu()) {
+    gpu_matmul(in, rows, out);
+  } else {
+    cpu_matmul(in, rows, out);
+  }
+#else
+  cpu_matmul(in, rows, out);
+#endif
+
+  std::vector<tcapint> shape = x->shape;
+  shape.back() = out_features;
+  // (The result is on the CPU already. If a later step is large enough for the
+  // GPU, it will move it.)
+  TensorPtr y = std::make_shared<Tensor>(out, shape, false, DeviceTag::CPU);
+  if (bias) {
+    y = y + bias;
+  }
+
+  return y;
+}
+
+void QuantizedLinear::save(std::ostream &os) const {
+  Module::save(os);
+  Serializer::write_tcapint(os, in_features);
+  Serializer::write_tcapint(os, out_features);
+  Serializer::write_symint(os, (symint)bits);
+  Serializer::write_symint(os, (symint)rotation_type);
+  os.write(reinterpret_cast<const char *>(&seed), sizeof(uint64_t));
+  os.write(reinterpret_cast<const char *>(scales.data()),
+           (std::streamsize)(sizeof(real1) * scales.size()));
+  os.write(reinterpret_cast<const char *>(codes.data()),
+           (std::streamsize)codes.size());
+  Serializer::write_bool(os, !!bias);
+  if (bias) {
+    bias->save(os);
+  }
+}
+
+LinearPtr QuantizedLinear::load_quantized(std::istream &is) {
+  QuantizedLinearPtr l = std::make_shared<QuantizedLinear>();
+  Serializer::read_tcapint(is, l->in_features);
+  Serializer::read_tcapint(is, l->out_features);
+  symint v;
+  Serializer::read_symint(is, v);
+  l->bits = (int)v;
+  Serializer::read_symint(is, v);
+  l->rotation_type = (RotationType)v;
+  is.read(reinterpret_cast<char *>(&(l->seed)), sizeof(uint64_t));
+  l->init();
+  l->scales.resize(l->blocks * l->out_features);
+  l->codes.resize(l->column_bytes() * l->out_features);
+  is.read(reinterpret_cast<char *>(l->scales.data()),
+          (std::streamsize)(sizeof(real1) * l->scales.size()));
+  is.read(reinterpret_cast<char *>(l->codes.data()),
+          (std::streamsize)l->codes.size());
+  if (!is) {
+    throw std::runtime_error("Unexpected end of file in QuantizedLinear!");
+  }
+  bool is_bias;
+  Serializer::read_bool(is, is_bias);
+  if (is_bias) {
+    l->bias = Parameter::load(is);
+  }
+
+  return l;
+}
+} // namespace Weed

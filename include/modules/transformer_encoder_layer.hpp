@@ -100,6 +100,9 @@ struct TransformerEncoderLayer : public Module {
   void set_max_kv_seq_len(tcapint m) override {
     self_attn->set_max_kv_seq_len(m);
   }
+  void set_kv_rotation(RotationType t, uint64_t seed) override {
+    self_attn->set_kv_rotation(t, seed);
+  }
 
   void reset_cache() override { self_attn->reset_cache(); }
 

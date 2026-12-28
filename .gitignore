@@ -17,6 +17,7 @@ _build/
 _cuda_build/
 _wasm_build/
 _ios_build/
+build/
 libweed.pc
 libweed-*/
 libweed_*.orig.tar.xz

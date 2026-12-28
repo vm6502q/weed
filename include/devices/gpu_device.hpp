@@ -44,6 +44,11 @@ struct GpuDevice {
   std::vector<EventVecPtr> wait_refs;
   std::list<QueueItem> wait_queue_items;
   std::vector<PoolItemPtr> poolItems;
+  // Reused by CallAndRead(), and only ever enlarged
+  BufferPtr call_in;
+  BufferPtr call_out;
+  size_t call_in_bytes = 0U;
+  size_t call_out_bytes = 0U;
 
   /**
    * Create a context to manage a specific device ID or device queue of
@@ -223,6 +228,16 @@ struct GpuDevice {
   void RequestKernel(const OCLAPI &api_call, const tcapint *vciArgs,
                      const size_t &nwi, std::vector<BufferPtr> buffers,
                      const size_t &nwi2 = 0U, const complex *c = nullptr);
+
+  /**
+   * Write an input, run a kernel on it, and read the output, all in one step
+   * that skips the callback queue (which would add latency to each small call).
+   * The input and output are the last two kernel arguments.
+   */
+  void CallAndRead(const OCLAPI &api_call, const std::vector<BufferPtr> &args,
+                   const void *in, const size_t &in_bytes, void *out,
+                   const size_t &out_bytes, const size_t &nwi,
+                   const size_t &nwi2);
 
   /**
    * Request a buffer zeroing in the queue (OpenCL v1.1 compatible style)

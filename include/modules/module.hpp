@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "common/seeded_rotation.hpp"
 #include "enums/module_type.hpp"
 #include "tensors/parameter.hpp"
 #include "tensors/symbol_tensor.hpp"
@@ -99,17 +100,22 @@ struct Module {
   /**
    * Migrate all parameters to CPU
    */
-  virtual void migrate_cpu(){};
+  virtual void migrate_cpu() {};
 
   /**
    * Migrate all parameters to GPU
    */
-  virtual void migrate_gpu(){};
+  virtual void migrate_gpu() {};
 
   /**
    * Set max KV sequence length
    */
   virtual void set_max_kv_seq_len(tcapint m) {}
+  /**
+   * Set how a quantized KV cache randomizes keys and values (from the next
+   * reset_cache(), if the cache is already in use)
+   */
+  virtual void set_kv_rotation(RotationType t, uint64_t seed) {}
 
   /**
    * Reset KV cache

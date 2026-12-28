@@ -97,11 +97,12 @@ struct MultiHeadAttention : public Module {
 
   // TurboQuant
   int kv_quant_bits = 0;
-  std::vector<real1> k_rotation;
-  std::vector<real1> v_rotation;
+  RotationType kv_rotation_type = UNITARY_ROTATION;
+  uint64_t kv_rotation_seed = 1U;
+  SeededRotation k_rotation;
+  SeededRotation v_rotation;
   QuantizedKVCache k_qcache;
   QuantizedKVCache v_qcache;
-  std::vector<real1> v_rotation_trans; // transpose of v_rotation for inverse
 
   std::vector<ParameterPtr> param_vector;
 
@@ -230,6 +231,11 @@ struct MultiHeadAttention : public Module {
     max_seq_len = m;
   }
 
+  void set_kv_rotation(RotationType t, uint64_t seed) override {
+    kv_rotation_type = t;
+    kv_rotation_seed = seed;
+  }
+
   tcapint get_kv_cache_len() const override {
     return is_caching() ? cache_len : 0U;
   }
@@ -240,8 +246,8 @@ struct MultiHeadAttention : public Module {
     cache_len = 0U;
     max_seq_len = 0U;
     cache_batch = 0U;
-    k_rotation.clear();
-    v_rotation.clear();
+    k_rotation = SeededRotation();
+    v_rotation = SeededRotation();
     k_qcache = QuantizedKVCache{};
     v_qcache = QuantizedKVCache{};
   }

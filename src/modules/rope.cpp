@@ -12,6 +12,7 @@
 #include "modules/rope.hpp"
 #include "common/serializer.hpp"
 #include "ops/in_place.hpp"
+#include "storage/all_storage.hpp"
 
 #include <map>
 #include <mutex>
@@ -65,10 +66,10 @@ void RoPE::_build_tables() {
     }
   }
 
-  cos_table = std::make_shared<Tensor>(
-      cos_data, std::vector<tcapint>{max_seq_len, head_dim}, false);
-  sin_table = std::make_shared<Tensor>(
-      sin_data, std::vector<tcapint>{max_seq_len, head_dim}, false);
+  // (On the CPU, whatever their size, since only a few rows are used at once)
+  const std::vector<tcapint> shape{max_seq_len, head_dim};
+  cos_table = std::make_shared<Tensor>(cos_data, shape, false, DeviceTag::CPU);
+  sin_table = std::make_shared<Tensor>(sin_data, shape, false, DeviceTag::CPU);
   shared = RoPETables(cos_table, sin_table);
 }
 
@@ -118,6 +119,22 @@ TensorPtr RoPE::_rotate_half(const TensorPtr x) {
   return out;
 }
 
+// Copy rows out of a table: a view would carry the whole table along, and the
+// size of that would send all arithmetic with it, however small, to the GPU.
+static TensorPtr copy_rows(const TensorPtr &table, const tcapint &offset,
+                           const tcapint &rows) {
+  const RealStorage &t = *static_cast<RealStorage *>(table->storage.get());
+  const tcapint d = table->shape[1U];
+  std::vector<real1> v(rows * d);
+  for (tcapint j = 0U; j < d; ++j) {
+    for (tcapint i = 0U; i < rows; ++i) {
+      v[i + j * rows] = t[offset + i + j * table->shape[0U]];
+    }
+  }
+
+  return std::make_shared<Tensor>(v, std::vector<tcapint>{rows, d});
+}
+
 TensorPtr RoPE::forward_at(const TensorPtr x, const tcapint &offset) {
   const symint T = (symint)x->shape[2U];
 
@@ -126,8 +143,8 @@ TensorPtr RoPE::forward_at(const TensorPtr x, const tcapint &offset) {
         "Input sequence length exceeds maximum RoPE sequence length!");
   }
 
-  TensorPtr c = Tensor::slice(cos_table, 0, offset, (tcapint)T);
-  TensorPtr s = Tensor::slice(sin_table, 0, offset, (tcapint)T);
+  TensorPtr c = copy_rows(cos_table, offset, (tcapint)T);
+  TensorPtr s = copy_rows(sin_table, offset, (tcapint)T);
 
   // Broadcast cos/sin to [1, 1, T, head_dim]
   TensorPtr cos_b = Tensor::reshape(c, {1, 1, T, (symint)head_dim});

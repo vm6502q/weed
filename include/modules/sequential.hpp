@@ -58,6 +58,11 @@ struct Sequential : public Module {
       md->set_max_kv_seq_len(m);
     }
   }
+  void set_kv_rotation(RotationType t, uint64_t seed) override {
+    for (const auto &md : layers) {
+      md->set_kv_rotation(t, seed);
+    }
+  }
 
   void reset_cache() override {
     seq_offset = 0U;

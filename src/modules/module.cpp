@@ -30,6 +30,7 @@
 #include "modules/min.hpp"
 #include "modules/multihead_attention.hpp"
 #include "modules/positional_encoding.hpp"
+#include "modules/quantized_linear.hpp"
 #include "modules/qwen_decoder_layer.hpp"
 #include "modules/relu.hpp"
 #include "modules/reshape.hpp"
@@ -82,6 +83,9 @@ ModulePtr Module::load(std::istream &is) {
     }
 
     return l;
+  }
+  case ModuleType::QUANTIZED_LINEAR_T: {
+    return QuantizedLinear::load_quantized(is);
   }
   case ModuleType::GELU_T: {
     return std::make_shared<GeLU>();

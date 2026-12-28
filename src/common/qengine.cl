@@ -537,6 +537,52 @@ void kernel matmul_real(
     }
 }
 
+// Product of a rotated input with a QuantizedLinear matrix. Work item (x, y) is
+// output feature x of row y. The columns of "codes" and "scales" are
+// interleaved, so that a group reads adjacent memory.
+void kernel matmul_quantized(
+    global const uint* codes,
+    global const real1* scales,
+    constant tcapint* args,
+    global const real1* x,
+    global real1* out)
+{
+    const uint blocks = (uint)args[0];
+    const bool is_nibbles = (args[1] == 4U);
+    const uint words = is_nibbles ? 8U : 16U;
+
+    global const uint* c = codes + i_X;
+    global const real1* xr = x + i_Y * blocks * 64U;
+    real1 total = ZERO_R1;
+    for (uint b = 0U; b < blocks; ++b) {
+        real1 sum = ZERO_R1;
+        for (uint w = 0U; w < words; ++w) {
+            const int v = as_int(*c);
+            c += S_X;
+            if (is_nibbles) {
+                sum += ((real1)((v << 28) >> 28) + (real1)0.5f) * xr[0];
+                sum += ((real1)((v << 24) >> 28) + (real1)0.5f) * xr[1];
+                sum += ((real1)((v << 20) >> 28) + (real1)0.5f) * xr[2];
+                sum += ((real1)((v << 16) >> 28) + (real1)0.5f) * xr[3];
+                sum += ((real1)((v << 12) >> 28) + (real1)0.5f) * xr[4];
+                sum += ((real1)((v << 8) >> 28) + (real1)0.5f) * xr[5];
+                sum += ((real1)((v << 4) >> 28) + (real1)0.5f) * xr[6];
+                sum += ((real1)(v >> 28) + (real1)0.5f) * xr[7];
+                xr += 8;
+            } else {
+                sum += ((real1)((v << 24) >> 24) + (real1)0.5f) * xr[0];
+                sum += ((real1)((v << 16) >> 24) + (real1)0.5f) * xr[1];
+                sum += ((real1)((v << 8) >> 24) + (real1)0.5f) * xr[2];
+                sum += ((real1)(v >> 24) + (real1)0.5f) * xr[3];
+                xr += 4;
+            }
+        }
+        total += scales[i_X + b * S_X] * sum;
+    }
+
+    out[i_Y + i_X * S_Y] = total;
+}
+
 void kernel matmul_complex(
     global const real1* a,
     global const real1* b,

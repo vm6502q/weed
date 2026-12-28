@@ -504,4 +504,20 @@ MICROSOFT_QUANTUM_DECL void set_max_kv_seq_len(_In_ uintw mid, _In_ uintw m) {
     module_results[mid]->error = 1;
   }
 }
+
+/// Choose how a quantized KV cache randomizes keys and values
+MICROSOFT_QUANTUM_DECL void set_kv_rotation(_In_ uintw mid, _In_ uintw type,
+                                            _In_ uintw seed) {
+  MODULE_LOCK_GUARD_VOID(mid);
+  module_results[mid]->error = 0;
+  try {
+    if (type > (uintw)HAAR_ROTATION) {
+      throw std::invalid_argument("Unknown RotationType!");
+    }
+    module_results[mid]->m->set_kv_rotation((RotationType)type, seed);
+  } catch (const std::exception &ex) {
+    std::cout << ex.what() << std::endl;
+    module_results[mid]->error = 1;
+  }
+}
 }

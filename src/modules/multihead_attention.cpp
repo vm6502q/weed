@@ -17,10 +17,10 @@
 #include "common/serializer.hpp"
 #include "ops/in_place.hpp"
 #include "ops/triu_fill.hpp"
+#include "storage/all_storage.hpp"
 #include "tensors/real_tensor.hpp"
 
 #include <cmath>
-#include <random>
 
 namespace Weed {
 
@@ -166,68 +166,34 @@ void QuantizedKVCache::read_columns(const tcapint rows, real1 *vals) const {
   }
 }
 
-// Build a random orthogonal rotation matrix of size d×d using
-// Householder reflections (a simple QR via random Gaussian matrix).
-// This is the "random rotation" step of TurboQuant.
-// (The seed is fixed, so that generation is repeatable. TurboQuant only needs
-// the rotation to be independent of the data.)
-static std::vector<real1> make_random_rotation(const tcapint d,
-                                               const unsigned seed) {
-  std::mt19937 rng(seed);
-  std::normal_distribution<real1> normal(0.0f, 1.0f);
-
-  // Fill d×d matrix with iid Gaussians (column-major)
-  std::vector<real1> R(d * d);
-  for (auto &v : R) {
-    v = normal(rng);
+// Rotate the last dimension of x, [..., d]. This is the "random rotation" step
+// of TurboQuant. (The seed is fixed, so that generation is repeatable.
+// TurboQuant only needs the rotation to be independent of the data.)
+static TensorPtr apply_rotation(const TensorPtr &x, const SeededRotation &r,
+                                const tcapint d, const bool inverse = false) {
+  if (r.type == NO_ROTATION) {
+    return x;
   }
-
-  // Gram-Schmidt orthogonalization (column-major: column j starts at R[j*d])
-  for (tcapint j = 0U; j < d; ++j) {
-    // Normalize column j
-    real1 norm = ZERO_R1;
-    for (tcapint i = 0U; i < d; ++i) {
-      norm += R[j * d + i] * R[j * d + i];
+  const TensorPtr xc = Tensor::contiguous(x)->cast(DeviceTag::CPU);
+  const RealStorage &xs = *static_cast<RealStorage *>(xc->storage.get());
+  const tcapint rows = x->get_broadcast_size() / d;
+  std::vector<real1> out(rows * d);
+  std::vector<real1> row(d);
+  for (tcapint i = 0U; i < rows; ++i) {
+    for (tcapint j = 0U; j < d; ++j) {
+      row[j] = xs[xc->offset + i + rows * j];
     }
-    norm = std::sqrt(norm);
-    if (norm < 1e-8f) {
-      norm = 1e-8f;
+    if (inverse) {
+      r.apply_inverse(row.data(), d);
+    } else {
+      r.apply(row.data(), d);
     }
-    for (tcapint i = 0U; i < d; ++i) {
-      R[j * d + i] /= norm;
-    }
-    // Subtract projection onto column j from all subsequent columns
-    for (tcapint k = j + 1U; k < d; ++k) {
-      real1 dot = ZERO_R1;
-      for (tcapint i = 0U; i < d; ++i) {
-        dot += R[j * d + i] * R[k * d + i];
-      }
-      for (tcapint i = 0U; i < d; ++i) {
-        R[k * d + i] -= dot * R[j * d + i];
-      }
+    for (tcapint j = 0U; j < d; ++j) {
+      out[i + rows * j] = row[j];
     }
   }
 
-  return R;
-}
-
-// Apply rotation R (d×d, column-major) to the last dimension of x.
-// x has shape [..., d]; result has same shape.
-static TensorPtr apply_rotation(const TensorPtr &x, const std::vector<real1> &R,
-                                const tcapint d) {
-  // Flatten x to [..., d], matmul with R, reshape back.
-  // R as a Tensor: shape [d, d], column-major (already in our format).
-  const std::vector<tcapint> x_shape = x->shape;
-  const tcapint outer = x->get_broadcast_size() / d;
-
-  TensorPtr x_flat =
-      Tensor::reshape(x, std::vector<symint>{(symint)outer, (symint)d});
-  TensorPtr R_tensor = std::make_shared<Tensor>(R, std::vector<tcapint>{d, d});
-  TensorPtr y_flat = x_flat >> R_tensor;
-
-  // Reshape back to original shape
-  std::vector<symint> out_shape(x_shape.begin(), x_shape.end());
-  return Tensor::reshape(y_flat, out_shape);
+  return std::make_shared<Tensor>(out, x->shape);
 }
 
 // ---------------------------------------------------------------------------
@@ -282,16 +248,11 @@ TensorPtr MultiHeadAttention::forward(const TensorPtr x) {
       cache_batch = (tcapint)B;
 
       if (kv_quant_bits > 0) {
-        k_rotation = make_random_rotation((tcapint)head_dim, 1U);
-        v_rotation = make_random_rotation((tcapint)head_dim, 2U);
-
-        // Precompute transpose (column-major transpose: swap i,j indices)
-        v_rotation_trans.resize(head_dim * head_dim);
-        for (tcapint i = 0U; i < (tcapint)head_dim; ++i) {
-          for (tcapint j = 0U; j < (tcapint)head_dim; ++j) {
-            v_rotation_trans[i * head_dim + j] = v_rotation[j * head_dim + i];
-          }
-        }
+        // The largest power of 2 that divides head_dim
+        const size_t block = (size_t)(head_dim & -head_dim);
+        k_rotation = SeededRotation(kv_rotation_type, kv_rotation_seed, block);
+        v_rotation =
+            SeededRotation(kv_rotation_type, kv_rotation_seed + 1U, block);
 
         // Pre-allocate packed caches
         // (B * num_kv_heads rows of head_dim values for each position)
@@ -455,7 +416,7 @@ TensorPtr MultiHeadAttention::forward(const TensorPtr x) {
 
   // TurboQuant: rotate output back from V's rotated basis
   if (caching && kv_quant_bits > 0) {
-    out = apply_rotation(out, v_rotation_trans, (tcapint)head_dim);
+    out = apply_rotation(out, v_rotation, (tcapint)head_dim, true);
   }
 
   // (B, T, num_heads * head_dim)

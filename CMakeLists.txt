@@ -36,6 +36,7 @@ add_library (weed STATIC
     src/modules/module.cpp
     src/modules/multihead_attention.cpp
     src/modules/positional_encoding.cpp
+    src/modules/quantized_linear.cpp
     src/modules/rope.cpp
     src/modules/sequential.cpp
     src/modules/swiglu.cpp
@@ -225,6 +226,7 @@ install (FILES
     include/common/oclengine.hpp
     include/common/parallel_for.hpp
     include/common/rapidcsv.h
+    include/common/seeded_rotation.hpp
     include/common/serializer.hpp
     include/common/weed_functions.hpp
     include/common/weed_types.hpp
@@ -268,6 +270,7 @@ install (FILES
     include/modules/positional_encoding.hpp
     include/modules/relu.hpp
     include/modules/rms_norm.hpp
+    include/modules/quantized_linear.hpp
     include/modules/rope.hpp
     include/modules/qrack_neuron.hpp
     include/modules/qrack_neuron_layer.hpp
